@@ -16,7 +16,7 @@
  * @module dsh-idle-shutdown/client
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-idle-shutdown',
+  id: 'dsh-idle-shutdown@2.3.0',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -28,10 +28,12 @@ window.__ModuleLoader__.load({
     const TITLE_CSS = `
 .isw-titlebar {
   position: fixed;
-  top: env(titlebar-area-y, 0px);
-  right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px)));
-  width: 46px;
-  height: env(titlebar-area-height, 40px);
+  --isw-one: calc(var(--dsh-windows-titlebar-height, 40px) / var(--dsh-windows-titlebar-height, 40px));
+  --isw-caption: min(var(--dsh-windows-titlebar-height, 40px), calc(40 * var(--isw-one)));
+  top: 0px;
+  right: max(var(--dsh-titlebar-controls, 228px), calc(100% - var(--dsh-windows-menu-start, 100vw)));
+  width: calc(46 * var(--isw-one));
+  height: var(--isw-caption);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -46,20 +48,21 @@ window.__ModuleLoader__.load({
   z-index: 2147483000;
   transition: background 120ms ease, color 120ms ease;
 }
+.isw-titlebar svg { width: calc(16 * var(--isw-one)); height: calc(16 * var(--isw-one)); }
 .isw-titlebar:hover { background: rgba(128, 128, 128, 0.18); }
 .isw-titlebar:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); outline-offset: -1px; }
 .isw-titlebar[data-on='true'] { color: var(--dsw-alias-brand-primary); }
 .isw-titlebar[data-on='false'] { color: var(--dsw-alias-state-idle-primary); }
 .isw-titlebar[data-mode='undo'] { color: var(--dsw-alias-state-warn-primary); }
 .isw-titlebar[data-committing='true'] { color: var(--dsw-alias-brand-primary); }
-/* The phase shown while the countdown is already in the system's hands. */
+/* The phase shown while the countdown is already in the system hands. */
 .isw-titlebar-fill {
   position: absolute;
-  left: 5px;
-  right: 5px;
-  bottom: 3px;
-  height: 2px;
-  border-radius: 1px;
+  left: calc(5 * var(--isw-one));
+  right: calc(5 * var(--isw-one));
+  bottom: calc(3 * var(--isw-one));
+  height: max(2px, calc(2 * var(--isw-one)));
+  border-radius: max(1px, var(--isw-one));
   background: var(--dsw-alias-brand-primary);
   transform-origin: left center;
   pointer-events: none;
@@ -68,20 +71,20 @@ window.__ModuleLoader__.load({
 .isw-titlebar[disabled] { cursor: default; opacity: 0.6; }
 .isw-popover {
   position: fixed;
-  top: calc(env(titlebar-area-y, 0px) + env(titlebar-area-height, 40px) + 6px);
-  right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px)) + 4px);
-  width: 260px;
+  top: calc(var(--isw-caption) + calc(6 * var(--isw-one)));
+  right: calc(max(var(--dsh-titlebar-controls, 228px), calc(100% - var(--dsh-windows-menu-start, 100vw))) - calc(4 * var(--isw-one)));
+  width: calc(260 * var(--isw-one));
   box-sizing: border-box;
-  padding: 10px;
-  border-radius: 10px;
+  padding: calc(10 * var(--isw-one));
+  border-radius: calc(10 * var(--isw-one));
   border: 1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-overlay);
   color: var(--dsw-alias-label-primary);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+  box-shadow: 0 calc(8 * var(--isw-one)) calc(28 * var(--isw-one)) rgba(0, 0, 0, 0.32);
   z-index: 2147483001;
   pointer-events: auto;
   -webkit-app-region: no-drag;
-  font-size: 12px;
+  font-size: calc(12 * var(--isw-one));
   line-height: 1.5;
 }
 .isw-popover-title { font-weight: 600; margin: 0 0 2px; }
