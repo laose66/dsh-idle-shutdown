@@ -16,7 +16,7 @@
  * @module dsh-idle-shutdown/client
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-idle-shutdown@2.3.0',
+  id: 'dsh-idle-shutdown',
   factory(require) {
     const React = require('react')
     const h = React.createElement
