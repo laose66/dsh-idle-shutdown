@@ -775,9 +775,12 @@ try {
   check('route: the config revision moved', woken.body.revision.config > since.config, `${woken.body.revision.config} vs ${since.config}`)
   equal('route: the runtime revision stayed put', woken.body.revision.runtime, since.runtime)
 
-  const chunk = await routeHost.callPath('/idle-shutdown/settings.js')
-  equal('route: the settings chunk answers', chunk.status, 200)
-  check('route: the chunk is a JavaScript module', String(chunk.text).includes('export default function createSettingsPage'), 'unexpected chunk body')
+  // The Settings page is inlined in the client bundle: a dsh-app:// dynamic
+  // import is refused by Chromium ("Failed to fetch dynamically imported
+  // module"), so the page must not need a second request.
+  const clientSource = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  check('client: the settings page is inlined', clientSource.includes('function createSettingsPage('), 'missing page')
+  check('client: no dynamic import of a chunk', !clientSource.includes("import('/idle-shutdown/settings.js')"), 'still imports the chunk')
 } finally {
   routeHost.dispose()
 }

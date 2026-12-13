@@ -2535,16 +2535,6 @@ export function apply(ctx, rawConfig) {
 
   /** Path the Client half reads and writes; both sides spell it the same. */
   const STATE_PATH = '/idle-shutdown/state'
-  /** Path of the lazily loaded Settings page chunk. */
-  const SETTINGS_PATH = '/idle-shutdown/settings.js'
-
-  /** Directory of this plugin, for serving the client chunk from disk. */
-  const pluginDir = () => dirname(fileURLToPath(import.meta.url))
-  let settingsSourceCache = null
-  const settingsSource = () => {
-    if (settingsSourceCache === null) settingsSourceCache = readFileSync(join(pluginDir(), 'settings.js'), 'utf8')
-    return settingsSourceCache
-  }
 
   /**
    * Two revisions, because the two kinds of change are watched differently:
@@ -2755,34 +2745,8 @@ export function apply(ctx, rawConfig) {
         // monitor is stopped (no tick runs then).
         writeState()
 
-        // The Settings page is its own chunk: serve it on demand so the page
-        // only parses it when the section is opened.
-        const disposeChunk = child.webServer.register({
-          kind: 'exact',
-          path: SETTINGS_PATH,
-          auth: 'required',
-          handler: (req, res) => {
-            if ((req.method ?? 'GET').toUpperCase() !== 'GET') {
-              res.statusCode = 405
-              res.end()
-              return
-            }
-            try {
-              const source = settingsSource()
-              res.statusCode = 200
-              res.setHeader('content-type', 'text/javascript; charset=utf-8')
-              res.setHeader('cache-control', 'no-store')
-              res.end(source)
-            } catch (error) {
-              res.statusCode = 500
-              res.setHeader('content-type', 'text/plain; charset=utf-8')
-              res.end(error instanceof Error ? error.message : String(error))
-            }
-          },
-        })
         return () => {
           dispose?.()
-          disposeChunk?.()
         }
       })
     })
