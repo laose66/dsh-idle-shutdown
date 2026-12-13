@@ -29,29 +29,30 @@ window.__ModuleLoader__.load({
 .isw-titlebar {
   position: fixed;
   --isw-caption: var(--dsh-windows-titlebar-height, 40px);
-  top: calc(var(--isw-caption) + 8px);
-  right: 12px;
+  top: 0;
+  right: calc(var(--isw-caption) * 3.45);
   width: calc(var(--isw-caption) * 1.15);
   height: var(--isw-caption);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 0;
-  border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: 8px;
-  background: var(--dsw-alias-bg-overlay);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   pointer-events: auto;
   -webkit-app-region: no-drag;
   z-index: 2147483000;
-  transition: background 120ms ease, color 120ms ease;
+  transition: background 90ms ease, color 90ms ease;
 }
-.isw-titlebar svg { width: calc(var(--isw-caption) * 0.42); height: calc(var(--isw-caption) * 0.42); }
-.isw-titlebar:hover { background: var(--dsw-alias-bg-layer-2); }
-.isw-titlebar:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.isw-titlebar svg { width: calc(var(--isw-caption) * 0.4); height: calc(var(--isw-caption) * 0.4); }
+.isw-titlebar:hover { background: rgba(255, 255, 255, 0.07); }
+.isw-titlebar:active { background: rgba(255, 255, 255, 0.14); }
+.isw-titlebar:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
 .isw-titlebar[data-on='true'] { color: var(--dsw-alias-brand-primary); }
-.isw-titlebar[data-on='false'] { color: var(--dsw-alias-state-idle-primary); }
+.isw-titlebar[data-on='false'] { color: var(--dsw-alias-label-secondary); }
 .isw-titlebar[data-mode='undo'] { color: var(--dsw-alias-state-warn-primary); }
 .isw-titlebar[data-committing='true'] { color: var(--dsw-alias-brand-primary); }
 /* The phase shown while the countdown is already in the system hands. */
@@ -59,19 +60,19 @@ window.__ModuleLoader__.load({
   position: absolute;
   left: 6px;
   right: 6px;
-  bottom: 4px;
+  bottom: 3px;
   height: 2px;
   border-radius: 1px;
   background: var(--dsw-alias-brand-primary);
   transform-origin: left center;
   pointer-events: none;
 }
-.isw-titlebar[data-open='true'] { background: var(--dsw-alias-bg-layer-3); }
+.isw-titlebar[data-open='true'] { background: rgba(255, 255, 255, 0.1); }
 .isw-titlebar[disabled] { cursor: default; opacity: 0.6; }
 .isw-popover {
   position: fixed;
-  top: calc(var(--isw-caption) + 44px);
-  right: 12px;
+  top: calc(var(--isw-caption) + 6px);
+  right: calc(var(--isw-caption) * 3.45);
   width: 260px;
   box-sizing: border-box;
   padding: 10px;
