@@ -2597,6 +2597,36 @@ export function apply(ctx, rawConfig) {
       req.on('error', reject)
     })
 
+  /**
+   * The HTTP status this route must answer with, or undefined to proceed.
+   *
+   * DSH 0.2.2 exposed `connection.requestRejection(request)`; 0.2.3 removed the
+   * wrapper and kept `admit(request)`, whose `rejection` field is where the
+   * wrapper read the status from. Ask for the old wrapper first and fall back to
+   * the admission object, so the same build runs on both shells. A check that
+   * throws fails closed: a refused request is a lost convenience, while an
+   * escaped exception turns the switch and the Settings page into HTTP 500s.
+   *
+   * @param service - the connection service.
+   * @param request - the route's request.
+   * @returns the rejection status, or undefined when the request may proceed.
+   */
+  const rejectionOf = (service, request) => {
+    try {
+      if (typeof service?.requestRejection === 'function') {
+        return service.requestRejection(request)
+      }
+      if (typeof service?.admit !== 'function') return 403
+      const admission = service.admit(request)
+      return admission !== null && typeof admission === 'object' && 'rejection' in admission
+        ? admission.rejection
+        : undefined
+    } catch (error) {
+      warn(`request authorization failed: ${error?.message ?? error}`)
+      return 403
+    }
+  }
+
   const registerRoutes = () => {
     if (typeof ctx.inject !== 'function') return
     // Do NOT pre-check `webServer` here: a cold profile boot applies this row
@@ -2610,7 +2640,7 @@ export function apply(ctx, rawConfig) {
           handler: async (req, res) => {
             // The same Host/Origin fence and login cookie every in-app route
             // uses, so only this authenticated GUI can flip the switch.
-            const rejection = child.connection.requestRejection(req)
+            const rejection = rejectionOf(child.connection, req)
             res.setHeader('cache-control', 'no-store')
             if (rejection !== undefined) {
               res.statusCode = rejection
@@ -2764,7 +2794,7 @@ export function apply(ctx, rawConfig) {
           kind: 'exact',
           path: SETTINGS_PATH,
           handler: (req, res) => {
-            if (child.connection.requestRejection(req) !== undefined) {
+            if (rejectionOf(child.connection, req) !== undefined) {
               res.statusCode = 401
               res.end()
               return

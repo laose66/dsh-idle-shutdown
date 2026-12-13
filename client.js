@@ -31,7 +31,8 @@ window.__ModuleLoader__.load({
   --isw-one: calc(var(--dsh-windows-titlebar-height, 40px) / var(--dsh-windows-titlebar-height, 40px));
   --isw-caption: min(var(--dsh-windows-titlebar-height, 40px), calc(40 * var(--isw-one)));
   top: 0px;
-  right: max(var(--dsh-titlebar-controls, 228px), calc(100% - var(--dsh-windows-menu-start, 100vw)));
+  /* 3 caption buttons at 46px: sit flush left of the native controls. */
+  right: calc(138 * var(--isw-one));
   width: calc(46 * var(--isw-one));
   height: var(--isw-caption);
   display: flex;
@@ -72,7 +73,7 @@ window.__ModuleLoader__.load({
 .isw-popover {
   position: fixed;
   top: calc(var(--isw-caption) + calc(6 * var(--isw-one)));
-  right: calc(max(var(--dsh-titlebar-controls, 228px), calc(100% - var(--dsh-windows-menu-start, 100vw))) - calc(4 * var(--isw-one)));
+  right: calc(138 * var(--isw-one));
   width: calc(260 * var(--isw-one));
   box-sizing: border-box;
   padding: calc(10 * var(--isw-one));
