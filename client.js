@@ -55,6 +55,11 @@ window.__ModuleLoader__.load({
 .isw-titlebar[data-on='false'] { color: var(--dsw-alias-label-secondary); }
 .isw-titlebar[data-mode='undo'] { color: var(--dsw-alias-state-warn-primary); }
 .isw-titlebar[data-committing='true'] { color: var(--dsw-alias-brand-primary); }
+/* Dark palette: --dsw-alias-brand-primary is near-white there and almost the
+   same as --dsw-alias-label-secondary, so on and off looked identical. Give
+   the armed switch an accent and dim the disarmed one instead. */
+body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'] { color: var(--dsw-alias-state-business-primary, var(--dsw-alias-link, #7aaaff)); }
+body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='false'] { color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, #aab1b9)); }
 /* The phase shown while the countdown is already in the system hands. */
 .isw-titlebar-fill {
   position: absolute;
