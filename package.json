@@ -1,7 +1,7 @@
 {
   "name": "dsh-idle-shutdown",
   "version": "2.5.0",
-  "description": "DeepSeek Harness plugin: shut the PC down when every conversation has been idle inside the windows you set. The last seconds are handed to the OS behind a hidden one-shot wake guard; DSH itself is closed by that shutdown. / DSH 空闲关机：时间段内所有对话空闲后关机。",
+  "description": "DeepSeek Harness plugin: idle shutdown with daily, one-shot, or counted time windows, cancellable countdowns, and keep-awake protection. / DSH 空闲关机：支持每天、仅一次或限次数时间段，可撤销倒计时和等待期间防休眠。",
   "type": "module",
   "license": "MIT",
   "author": "laose66",
@@ -12,6 +12,9 @@
   },
   "bugs": {
     "url": "https://github.com/laose66/dsh-idle-shutdown/issues"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
   },
   "keywords": [
     "dsh-plugin",
@@ -30,16 +33,21 @@
   "files": [
     "index.js",
     "client.js",
-        "cordis.patch.yml",
+    "cordis.patch.yml",
     "locale/*.json",
     "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
     "LICENSE",
     "icon.svg",
+    "docs",
     "self-test.mjs",
     "verify-clock.ps1"
   ],
   "scripts": {
-    "test": "node self-test.mjs"
+    "test": "node self-test.mjs",
+    "check": "node --check index.js && node --check client.js"
   },
   "dsh": {
     "bundle": {
