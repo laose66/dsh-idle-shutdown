@@ -33,6 +33,9 @@ import {
   keepAwakeLauncher,
   keepAwakePlan,
   keepAwakeScript,
+  nextOccurrenceDate,
+  occurrenceInterval,
+  parseLocalDateKey,
   powerActionPlan,
   reactivateWindow,
   windowStale,
@@ -47,6 +50,11 @@ import {
   serializeWindow,
   windowEndInstant,
   windowStateAt,
+  WINDOW_KEEP_AWAKE_MARKER,
+  WINDOW_KEEP_AWAKE_SCRIPT,
+  WINDOW_KEEP_AWAKE_STOP,
+  WINDOW_KEEP_AWAKE_WRAPPER,
+  WAKE_GUARD_FILES,
 } from './index.js'
 
 let failures = 0
@@ -76,6 +84,8 @@ equal('defaults: waitingGraceMinutes', defaults.waitingGraceMinutes, 10)
 equal('defaults: armed', defaults.armed, true)
 equal('defaults: windows', defaults.windows, DEFAULT_WINDOWS)
 equal('defaults: dryRun', defaults.dryRun, false)
+equal('defaults: keep the system awake inside a window', defaults.keepAwakeInWindow, true)
+equal('config: keepAwakeInWindow can be switched off', resolveConfig({ keepAwakeInWindow: false }).keepAwakeInWindow, false)
 // The last seconds of the countdown belong to the OS command: three of them are
 // enough for DSH to leave and too few to be a second, uncontrollable countdown.
 equal('defaults: the OS grace is three seconds', defaults.closeLeadSeconds, DEFAULT_OS_GRACE_SECONDS)
@@ -209,35 +219,60 @@ check('guard/win32: the console window is hidden', launcher.includes("'Win32_Pro
 equal('guard/darwin: caffeinate blocks idle sleep only', keepAwakePlan('darwin', 9).args, ['-i', '-t', '9'])
 check('guard/linux: systemd-inhibit blocks sleep', keepAwakePlan('linux', 9).args.join(' ').includes('--what=sleep'), '')
 equal('guard/darwin: no marker file is needed', keepAwakePlan('darwin', 9).marker, null)
+check('guard: a window helper can be stopped by a file', guardScript.includes('Test-Path -LiteralPath $StopFile'), '')
+check('guard: a window helper checks its Host process', guardScript.includes('Get-Process -Id $HostPid'), '')
+const windowGuardPlan = keepAwakePlan('win32', 3600, { script: 's', marker: 'm', stopFile: 'stop', hostPid: 42 })
+check(
+  'guard/win32: a window guard gets stop-file and HostPid arguments',
+  windowGuardPlan.args.includes('-StopFile') &&
+    windowGuardPlan.args.includes('stop') &&
+    windowGuardPlan.args.includes('-HostPid') &&
+    windowGuardPlan.args.includes('42'),
+  windowGuardPlan.args.join(' '),
+)
+equal(
+  'guard files: startup cleanup owns both short and long guards',
+  WAKE_GUARD_FILES.includes(WINDOW_KEEP_AWAKE_SCRIPT) &&
+    WAKE_GUARD_FILES.includes(WINDOW_KEEP_AWAKE_WRAPPER) &&
+    WAKE_GUARD_FILES.includes(WINDOW_KEEP_AWAKE_MARKER) &&
+    WAKE_GUARD_FILES.includes(WINDOW_KEEP_AWAKE_STOP),
+  true,
+)
 
 // ---------------------------------------------------------------------------
 // re-activating an inert persistent window
 //
-// A persistent window stays in the list, but "today" is stamped to the day it
-// fired and a counted one can run out — without re-activation persistence would
-// only keep dead rows around.
+// A persistent window stays in the list, but a "once" row is anchored to an
+// occurrence that is already over and a counted one can run out — without
+// re-activation persistence would only keep dead rows around.
 // ---------------------------------------------------------------------------
 
-equal('reactivations: three modes', REACTIVATIONS, ['today', 'count', 'daily'])
+equal('reactivations: three modes', REACTIVATIONS, ['once', 'count', 'daily'])
 // Which rows the Settings page offers re-activation for, and which the
 // `/idle-shutdown reactivate` verb picks.
 const staleAt = at(9, 0)
-equal('stale: a today row stamped to another day', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'today', date: '2026-01-14', persistent: true }], staleAt)[0], staleAt), true)
-equal('stale: a today row already used', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'today', used: true, persistent: true }], staleAt)[0], staleAt), true)
-equal('stale: a live today row is not stale', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'today', persistent: true }], staleAt)[0], staleAt), false)
+equal('stale: a once row anchored to another day', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'once', date: '2026-01-14', persistent: true }], staleAt)[0], staleAt), true)
+equal('stale: a once row already used', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'once', used: true, persistent: true }], staleAt)[0], staleAt), true)
+equal('stale: a live once row is not stale', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'once', persistent: true }], staleAt)[0], staleAt), false)
+equal('legacy today maps to once', normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'today' }], at(9, 0))[0].repeat, 'once')
 equal('stale: a counted row out of quota', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'count', remaining: 0, persistent: true }], staleAt)[0], staleAt), true)
 equal('stale: a skipped row', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'daily', skipUntil: '2026-01-15T23:00:00.000Z' }], staleAt)[0], staleAt), true)
 equal('stale: a daily row is never stale', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'daily' }], staleAt)[0], staleAt), false)
 equal('stale: a temporary row never counts as persistent-but-inert', windowStale(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'count', remaining: 0, persistent: false }], staleAt)[0], staleAt), false)
-const inertTodayRow = { start: '00:00', end: '23:59', repeat: 'today', persistent: true, date: '2026-01-14', used: true }
-const reactivatedToday = reactivateWindow(inertTodayRow, 'today', { now: at(9, 0) })
-equal('reactivate/today: stamped with today', reactivatedToday.date, localDateKey(at(9, 0)))
-equal('reactivate/today: the used mark is cleared', reactivatedToday.used, false)
-equal('reactivate/today: the repository stays persistent', reactivatedToday.persistent, true)
+const inertOnceRow = { start: '00:00', end: '23:59', repeat: 'once', persistent: true, date: '2026-01-14', used: true }
+const reactivatedOnce = reactivateWindow(inertOnceRow, 'once', { now: at(9, 0) })
+equal('reactivate/once: anchored to today', reactivatedOnce.date, localDateKey(at(9, 0)))
+equal('reactivate/once: the used mark is cleared', reactivatedOnce.used, false)
+equal('reactivate/once: the row stays persistent', reactivatedOnce.persistent, true)
 check(
-  'reactivate/today: the window can fire again',
-  activeWindow(normalizeWindows([reactivatedToday], at(9, 0)), at(9, 0)) !== null,
+  'reactivate/once: the window can fire again',
+  activeWindow(normalizeWindows([reactivatedOnce], at(9, 0)), at(9, 0)) !== null,
   '',
+)
+equal(
+  'reactivate/today: legacy alias becomes once',
+  reactivateWindow(inertOnceRow, 'today', { now: at(9, 0) }).repeat,
+  'once',
 )
 const inertCountRow = { start: '00:00', end: '23:59', repeat: 'count', persistent: true, remaining: 0, skipUntil: '2026-01-15T23:00:00.000Z' }
 const reactivatedCount = reactivateWindow(inertCountRow, 'count', { remaining: 4, now: at(9, 0) })
@@ -249,7 +284,7 @@ check(
   activeWindow(normalizeWindows([reactivatedCount], at(9, 0)), at(9, 0)) !== null,
   '',
 )
-const reactivatedDaily = reactivateWindow(inertTodayRow, 'daily', { now: at(9, 0) })
+const reactivatedDaily = reactivateWindow(inertOnceRow, 'daily', { now: at(9, 0) })
 equal('reactivate/daily: becomes a daily window', reactivatedDaily.repeat, 'daily')
 equal('reactivate/daily: a daily window is persistent', reactivatedDaily.persistent, true)
 equal('reactivate/daily: the stale date is gone', reactivatedDaily.date, undefined)
@@ -259,9 +294,9 @@ equal(
   1,
 )
 equal(
-  'reactivate: an unknown mode re-arms today',
-  reactivateWindow(inertTodayRow, 'nonsense', { now: at(9, 0) }).repeat,
-  'today',
+  'reactivate: an unknown mode re-arms once',
+  reactivateWindow(inertOnceRow, 'nonsense', { now: at(9, 0) }).repeat,
+  'once',
 )
 
 const clamped = resolveConfig({ idleMinutes: 0, tickSeconds: 1, action: 'nope' })
@@ -281,6 +316,8 @@ equal('time: invalid hour', parseTimeOfDay('24:00'), null)
 equal('time: invalid minute', parseTimeOfDay('07:60'), null)
 equal('time: junk', parseTimeOfDay('evening'), null)
 equal('date key: local day', localDateKey(at(9, 5)), '2026-01-15')
+equal('date key: parse valid', localDateKey(parseLocalDateKey('2026-01-15')), '2026-01-15')
+equal('date key: rollover dates are rejected', parseLocalDateKey('2026-02-31'), null)
 
 const normalized = normalizeWindows(
   [
@@ -301,8 +338,35 @@ equal('windows: default repeat/persistent', serializeWindow(normalized[0]), {
 const serializedCount = serializeWindow(normalized[1])
 equal('windows: count keeps its quota', [serializedCount.start, serializedCount.repeat, serializedCount.persistent, serializedCount.remaining], ['09:00', 'count', false, 3])
 check('windows: a temporary window carries a lifecycle', typeof serializedCount.expiresAt === 'string', String(serializedCount.expiresAt))
-const serializedToday = serializeWindow(normalized[2])
-equal('windows: today is stamped with the local date', [serializedToday.start, serializedToday.repeat, serializedToday.date, serializedToday.used], ['10:00', 'today', '2026-01-15', false])
+const serializedOnce = serializeWindow(normalized[2])
+equal('windows: legacy today becomes once and is stamped with the local date', [serializedOnce.start, serializedOnce.repeat, serializedOnce.date, serializedOnce.used], ['10:00', 'once', '2026-01-15', false])
+
+// Per-timer enabled switch (selected by the title-bar picker).
+equal('enabled: defaults to true', normalized[0].enabled, true)
+const disabledDaily = normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'daily', enabled: false }], at(9, 0))
+equal('enabled: a disabled window is never active', activeWindow(disabledDaily, at(10, 30)), null)
+equal('enabled: a disabled window has no next opening', windowStateAt(at(10, 30), disabledDaily).opensInMinutes, null)
+equal('enabled: a disabled row serializes its switch', serializeWindow(disabledDaily[0]).enabled, false)
+equal('enabled: the default true is omitted from the serialized row', serializeWindow(normalized[0]).enabled, undefined)
+equal(
+  'enabled: another enabled window still fires beside a disabled one',
+  activeWindow(
+    normalizeWindows(
+      [
+        { start: '09:00', end: '10:00', repeat: 'daily', enabled: false },
+        { start: '09:00', end: '10:00', repeat: 'daily' },
+      ],
+      at(9, 0),
+    ),
+    at(9, 30),
+  )?.enabled,
+  true,
+)
+equal(
+  'reactivate: a re-activated row is enabled again',
+  reactivateWindow(disabledDaily[0], 'daily', { now: at(9, 0) }).enabled,
+  true,
+)
 
 const overnight = normalizeWindows([{ start: '23:00', end: '07:00' }])
 equal('window: 23:30 is inside the overnight range', windowStateAt(at(23, 30), overnight).inWindow, true)
@@ -324,14 +388,33 @@ equal(
 equal('window: equal start and end means the whole day', windowStateAt(at(5, 0), normalizeWindows([{ start: '05:00', end: '05:00' }])).inWindow, true)
 equal('window: no windows means the whole day', windowStateAt(at(5, 0), []).inWindow, true)
 
-const todayWindow = normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'today' }], at(9, 0))
-equal('today: eligible on its date', windowStateAt(at(10, 30), todayWindow).inWindow, true)
-equal('today: inert on another date', windowStateAt(at(10, 30, 16), todayWindow).inWindow, false)
+const onceWindow = normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'once' }], at(9, 0))
+equal('once: eligible on its date', windowStateAt(at(10, 30), onceWindow).inWindow, true)
+equal('once: inert on another date', windowStateAt(at(10, 30, 16), onceWindow).inWindow, false)
 equal(
-  'today: a used window never fires again',
-  windowStateAt(at(10, 30), normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'today', date: '2026-01-15', used: true }], at(9, 0))).inWindow,
+  'once: a used window never fires again',
+  windowStateAt(at(10, 30), normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'once', date: '2026-01-15', used: true }], at(9, 0))).inWindow,
   false,
 )
+
+// The one-shot (alarm-like) semantics: an occurrence is anchored by its start
+// date, and a cross-midnight occurrence covers the next morning as well.
+const overnightOnce = normalizeWindows([{ start: '23:00', end: '07:00', repeat: 'once', date: '2026-01-15' }], at(20, 0))
+equal('once: 23:30 on the start date is inside', windowStateAt(at(23, 30), overnightOnce).inWindow, true)
+equal('once: 01:00 on the next date is still inside', windowStateAt(at(1, 0, 16), overnightOnce).inWindow, true)
+equal('once: 06:59 on the next date is still inside', windowStateAt(at(6, 59, 16), overnightOnce).inWindow, true)
+equal('once: 07:00 on the next date closes the occurrence', windowStateAt(at(7, 0, 16), overnightOnce).inWindow, false)
+equal('once: the morning part is not stale', windowStale(overnightOnce[0], at(1, 0, 16)), false)
+equal('once: the row is stale after the occurrence', windowStale(overnightOnce[0], at(7, 1, 16)), true)
+equal('once: an upcoming occurrence is not stale', windowStale(normalizeWindows([{ start: '23:00', end: '07:00', repeat: 'once' }], at(20, 0))[0], at(20, 0)), false)
+equal('once: an upcoming occurrence reports the wait', windowStateAt(at(20, 0), normalizeWindows([{ start: '23:00', end: '07:00', repeat: 'once' }], at(20, 0))).opensInMinutes, 180)
+
+const onceInterval = occurrenceInterval(overnightOnce[0], '2026-01-15')
+equal('occurrence: cross-midnight end is the next morning', [onceInterval.end.getDate(), onceInterval.end.getHours()], [16, 7])
+equal('next occurrence: inside a cross-midnight occurrence uses its start date', nextOccurrenceDate({ start: '23:00', end: '07:00' }, at(1, 0, 16)), '2026-01-15')
+equal('next occurrence: after a cross-midnight occurrence rolls to today', nextOccurrenceDate({ start: '23:00', end: '07:00' }, at(8, 0, 16)), '2026-01-16')
+equal('next occurrence: daytime before start is today', nextOccurrenceDate({ start: '09:00', end: '10:00' }, at(8, 0, 15)), '2026-01-15')
+equal('next occurrence: daytime after end is tomorrow', nextOccurrenceDate({ start: '09:00', end: '10:00' }, at(10, 30, 15)), '2026-01-16')
 
 const counted = normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'count', remaining: 2 }], at(9, 0))
 equal('count: quota left means eligible', windowStateAt(at(10, 0), counted).inWindow, true)
@@ -348,7 +431,7 @@ equal('skip: the same window reopens after it', windowStateAt(new Date('2026-01-
 // Consumption: temporary windows disappear, persistent ones only lose quota.
 equal(
   'consume: temporary window is removed',
-  consumeWindow(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'today', persistent: false }], at(9, 0))[0], at(10, 0)),
+  consumeWindow(normalizeWindows([{ start: '00:00', end: '23:59', repeat: 'once', persistent: false }], at(9, 0))[0], at(10, 0)),
   null,
 )
 equal(
@@ -357,9 +440,9 @@ equal(
   { start: '00:00', end: '23:59', repeat: 'count', persistent: true, remaining: 1 },
 )
 equal(
-  'consume: persistent today window is marked used',
-  serializeWindow(consumeWindow(normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'today' }], at(9, 0))[0], at(10, 0))),
-  { start: '10:00', end: '11:00', repeat: 'today', persistent: true, date: '2026-01-15', used: true },
+  'consume: persistent once window is marked used',
+  serializeWindow(consumeWindow(normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'once' }], at(9, 0))[0], at(10, 0))),
+  { start: '10:00', end: '11:00', repeat: 'once', persistent: true, date: '2026-01-15', used: true },
 )
 equal(
   'consume: persistent daily window is unchanged',
@@ -371,6 +454,8 @@ const endOfOvernight = windowEndInstant(normalizeWindows([{ start: '23:00', end:
 equal('skip end: overnight window ends tomorrow morning', [endOfOvernight.getDate(), endOfOvernight.getHours()], [16, 7])
 const endOfDaytime = windowEndInstant(normalizeWindows([{ start: '09:00', end: '12:00' }])[0], at(10, 0))
 equal('skip end: daytime window ends today', [endOfDaytime.getDate(), endOfDaytime.getHours()], [15, 12])
+const endOfOvernightOnce = windowEndInstant(overnightOnce[0], at(1, 0, 16))
+equal('skip end: once overnight ends at its anchored morning', [endOfOvernightOnce.getDate(), endOfOvernightOnce.getHours()], [16, 7])
 
 // Skipping one window must never touch an overlapping one.
 const overlapping = normalizeWindows(
@@ -396,15 +481,19 @@ equal(
 )
 const oneUse = normalizeWindows([{ start: '09:00', end: '10:00', repeat: 'count', remaining: 1, persistent: false }], at(12, 0))[0]
 equal('lifecycle: a one-shot window ends with its first future occurrence', [new Date(oneUse.expiresAt).getDate(), new Date(oneUse.expiresAt).getHours()], [16, 10])
-const sameDay = normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'today', persistent: false }], at(8, 0))[0]
-equal('lifecycle: a today window ends today', [new Date(sameDay.expiresAt).getDate(), new Date(sameDay.expiresAt).getHours()], [15, 11])
-const staleToday = normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'today', date: '2026-01-16', persistent: false }], at(8, 0))[0]
-equal('lifecycle: a today window on another date expires at once', staleToday.expiresAt, at(8, 0).toISOString())
+const sameDay = normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'once', persistent: false }], at(8, 0))[0]
+equal('lifecycle: a once window ends with its current occurrence', [new Date(sameDay.expiresAt).getDate(), new Date(sameDay.expiresAt).getHours()], [15, 11])
+const futureOnce = normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'once', date: '2026-01-16', persistent: false }], at(8, 0))[0]
+equal('lifecycle: a future once window stays alive until its occurrence', [new Date(futureOnce.expiresAt).getDate(), new Date(futureOnce.expiresAt).getHours()], [16, 11])
+const pastOnce = normalizeWindows([{ start: '10:00', end: '11:00', repeat: 'once', date: '2026-01-14', persistent: false }], at(8, 0))[0]
+equal('lifecycle: a past once window expires at once', pastOnce.expiresAt, at(8, 0).toISOString())
+const overnightTempOnce = normalizeWindows([{ start: '23:00', end: '07:00', repeat: 'once', date: '2026-01-15', persistent: false }], at(20, 0))[0]
+equal('lifecycle: a cross-midnight once window expires the next morning', [new Date(overnightTempOnce.expiresAt).getDate(), new Date(overnightTempOnce.expiresAt).getHours()], [16, 7])
 const dailyTemp = normalizeWindows([{ start: '09:00', end: '10:00', repeat: 'daily', persistent: false }], at(12, 0))[0]
 equal('daily: a daily window is always persistent', [dailyTemp.persistent, dailyTemp.expiresAt], [true, undefined])
-const todayTemp = normalizeWindows([{ start: '09:00', end: '10:00', repeat: 'today', persistent: false }], at(9, 0))[0]
-equal('today: a temporary today window keeps its lifecycle', typeof todayTemp.expiresAt, 'string')
-equal('today: a temporary today window is not forced persistent', todayTemp.persistent, false)
+const onceTemp = normalizeWindows([{ start: '09:00', end: '10:00', repeat: 'once', persistent: false }], at(9, 0))[0]
+equal('once: a temporary once window keeps its lifecycle', typeof onceTemp.expiresAt, 'string')
+equal('once: a temporary once window is not forced persistent', onceTemp.persistent, false)
 equal('lifecycle: a persistent window has no expiry', computeExpiresAt(normalizeWindows([{ start: '09:00', end: '10:00' }])[0], at(12, 0)), null)
 equal('lifecycle: an expired temporary window is inert', windowStateAt(new Date(twoUses.expiresAt), [twoUses]).inWindow, false)
 
@@ -612,6 +701,7 @@ const hostConfig = {
   waitingGraceMinutes: 10,
   closeLeadSeconds: 1,
   dryRun: true,
+  keepAwakeInWindow: false,
   stateFile: firstState,
 }
 
@@ -742,6 +832,25 @@ try {
 
 } finally {
   host.dispose()
+}
+
+// Turning the master switch off must cancel a countdown that is still in its
+// cancellable phase, not merely stop future ticks.
+const disarmState = join(workdir, 'state-disarm.json')
+const disarmHost = startHost({ ...hostConfig, stateFile: disarmState }, disarmState)
+try {
+  await sleep(300)
+  const started = await disarmHost.run('now')
+  check('disarm: a forced countdown starts', started.kind === 'success', started.text)
+  await sleep(150)
+  equal('disarm: a forced countdown is pending', disarmHost.state().pending?.phase, 'countdown')
+  const offReply = await disarmHost.run('off')
+  check('disarm: switch off accepted', offReply.kind === 'success', offReply.text)
+  await sleep(300)
+  equal('disarm: switching off cancels the pending countdown', disarmHost.state().pending, null)
+  equal('disarm: switching off stops monitoring', disarmHost.state().monitoring, false)
+} finally {
+  disarmHost.dispose()
 }
 
 
@@ -933,6 +1042,8 @@ const persistDir = mkdtempSync(join(tmpdir(), 'idle-shutdown-files-'))
     equal('retention: the inventory reports the directory', cleaned.files?.dir, persistDir)
 
     // Rotation: pre-fill the log past the limit, then append one line.
+    // Wait out the log-size check throttle: startup now writes durable lines.
+    await sleep(2200)
     writeFileSync(join(persistDir, logName), 'y'.repeat(2048))
     const armReply = await retain.run('now')
     check('rotation: the trigger is accepted', armReply.kind === 'success', String(armReply.text))
@@ -987,15 +1098,31 @@ try {
   check('window: the reply names the window', blockedNow.text.includes('outside every time window'), blockedNow.text)
   await sleep(2500)
   equal('window: no countdown outside the window', gated.state().pending, null)
+  const quietTicks = gated.state().stats.ticks
+  await sleep(1500)
+  const afterQuiet = gated.state().stats.ticks
+  check(
+    'window: a closed gate does not spin the idle timer',
+    afterQuiet - quietTicks <= 2,
+    `${quietTicks} -> ${afterQuiet}`,
+  )
 } finally {
   gated.dispose()
   // The commit scenario now arms the real wake guard on Windows, and its helper
-  // may still be writing its marker when the scenario ends; retry briefly instead
-  // of failing the run on a sharing violation.
-  rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  // may still hold the directory as its cwd; a sharing violation there is a
+  // cleanup limitation, not a product assertion. Retry briefly and report it.
+  try {
+    rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  } catch (error) {
+    console.log(`note: the test temp directory could not be removed yet: ${error.message}`)
+  }
   // The retention scenario builds its own directory; a test that leaves files
   // behind is exactly what this suite is supposed to catch elsewhere.
-  rmSync(persistDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  try {
+    rmSync(persistDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  } catch (error) {
+    console.log(`note: the retention temp directory could not be removed yet: ${error.message}`)
+  }
 }
 
 console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)

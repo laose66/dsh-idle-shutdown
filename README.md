@@ -9,13 +9,15 @@ DeepSeek Harness 插件：**当所有对话都空闲下来、并且当前落在�
 
 | 能力 | 说明 |
 | --- | --- |
-| 只在时间段内动手 | 每天 / 仅今天 / 限次数 × **持久 / 临时**；跨零点（`20:00 → 07:00`）直接写；没有时间段＝全天 |
+| 只在时间段内动手 | 每天 / **仅一次（闹钟式）** / 限次数 × **持久 / 临时**；跨零点（`20:00 → 07:00`）直接写；没有时间段＝全天 |
 | 什么算"有活" | 会话事件流、未结束的回合/步骤、运行中的后台任务、终端活动、**排队中的输入**；鼠标键盘活动**不算** |
 | 空闲多久才动手 | 可配置（默认 30 分钟，最小 0.05 分钟仅用于测试，最大 3 小时） |
 | 倒计时可撤销 | 标题栏按钮变「撤销」，可**撤销本次**或**撤销并跳过本时间段**；倒计时期间任何对话活动都会取消它 |
 | 最后几秒不可撤销 | 只有倒计时最后 3 秒（可配 3–60 秒）交给系统关机命令，这之前一直可撤销 |
 | DSH 由系统关闭 | 插件不自己去退出 DSH：`shutdown` 会发 `WM_QUERYENDSESSION`/`WM_ENDSESSION`，Electron 收到后正常退出（实测约 1 秒），而 `/t` 隐含 `/f`，应用也拦不住它 |
 | 睡觉不会变成"醒来就关机" | 提交前检测挂起/改钟；最后一次交接前用唤醒守卫**锁住系统不休眠**（不点亮屏幕） |
+| 不被系统先睡 | `keepAwakeInWindow` 在窗口打开期间保持系统不休眠；**仅一次**窗口从设置起等到这一轮结束，避免系统空闲休眠错过闹钟 |
+| 开关时选择定时 | 右上角电源按钮从关闭切到开启时弹出多选清单，只启用勾选的定时；勾选已失效的定时会按闹钟方式重新激活 |
 | 时间段过期还能救 | 失效的持久时间段，用它自己的「重复」下拉框重新选择即可重新激活 |
 | 干净收尾 | 状态文件 + 滚动日志，有保留上限；不轮询、空闲时零唤醒 |
 
@@ -89,6 +91,7 @@ github:laose66/dsh-idle-shutdown
 ### 标题栏按钮
 
 - 平时是**电源开关**：点亮＝启用，熄灭＝即使满足条件也不执行（关闭时插件不挂任何监听、不设定时器）。
+- **从关闭切到开启时**会先弹出定时选择清单（可多选）：勾选的定时才生效，未勾选的保持关闭；勾选已失效的定时会像闹钟一样重新激活。每个定时自己的启用状态会持久化，之后可在设置页逐个调整。
 - **倒计时开始后变成撤销按钮**（警示色）：点击弹出菜单
   1. **撤销此次关机**：只取消这一次；
   2. **撤销并跳过本时间段**：取消，并让当前时间段到本轮结束前不再触发。
@@ -98,20 +101,25 @@ github:laose66/dsh-idle-shutdown
 
 ### 设置页
 
-**设置 → 空闲关机**：开关、空闲等待、倒计时、不可撤销秒数、时间段列表。底部固定一条操作栏（还原默认 / 取消 / 保存），滚动不会带走它。页面随客户端包一起加载（不额外请求分块：`dsh-app://` 页面禁止动态 `import()` 自定义协议地址）。
+**设置 → 空闲关机**：开关、空闲等待、倒计时、不可撤销秒数、等待触发时防休眠、时间段列表（每个时间段带“启用”复选框）。底部固定一条操作栏（还原默认 / 取消 / 保存），滚动不会带走它。页面随客户端包一起加载（不额外请求分块：`dsh-app://` 页面禁止动态 `import()` 自定义协议地址）。
 
 ### 时间段模型
 
 | 属性 | 取值 | 说明 |
 | --- | --- | --- |
 | `start` / `end` | `HH:MM` | 每日范围；`end` 早于 `start` 表示跨零点；`start === end` 表示全天 |
-| `repeat` | `daily` / `today` / `count` | 每天 / 仅今天 / 最多 `remaining` 次 |
+| `repeat` | `daily` / `once` / `count` | 每天 / 仅一次（闹钟式） / 最多 `remaining` 次 |
 | `remaining` | 数字 | 仅 `count` 使用，每触发一次减一 |
 | `persistent` | `true` / `false` | 触发后保留（只是变成不可再触发）；临时＝触发一次后自动从列表删除。**「每天」强制持久** |
+| `enabled` | `true` / `false` | 每个定时自己的开关；只有 `true` 的定时参与触发。右上角开启时的多选清单和设置页复选框都修改它 |
 
 - `skipUntil`：跳过截止时刻，只作用于被跳过的那一条。
 - **临时**时间段有生命周期：由「第一次还能用的那一段 + 还能执行的次数」算出终点，到期自动删除。
-- **重新激活（不另设按钮）**：失效的持久行，其「重复」下拉框会显示成 `已失效，重新选择即激活`；重新选「仅今天」＝重盖今天日期并清掉已执行/跳过，选「限次数」＝重给配额（旁边次数框改数字同样算），选「每天」＝转成每天+持久。命令行也有：`/idle-shutdown reactivate [today|count|daily]`。
+- **仅一次＝闹钟**：它锚定到“当前/下一次 occurrence 的起始日期”，跨零点窗口以此为单位计算整段（例如 `2026-12-15 23:00 → 2026-12-16 07:00`）。在已开始的那一轮里设置会立即生效；在窗口外设置会等待下一次；这一轮结束或触发后就失效，不会自动重复。旧配置里的 `today` 会按 `once` 读取。
+- **重新激活（不另设按钮）**：失效的持久行，其「重复」下拉框会显示成 `已失效，重新选择即激活`；重新选「仅一次」＝重新锚定到当前/下一次 occurrence 并清掉已执行/跳过，选「限次数」＝重给配额（旁边次数框改数字同样算），选「每天」＝转成每天+持久。命令行也有：`/idle-shutdown reactivate [once|count|daily]`（旧参数 `today` 仍兼容）。
+- **等待触发时防休眠**：`keepAwakeInWindow`（默认 `true`）在窗口打开期间保持系统不因空闲而睡眠；仅一次窗口还会从设置起一直保持到这一轮结束/触发，防止 Windows Modern Standby 先睡而错过闹钟。没有时间段（全天）时同样保持，按 6 小时租约自动续期。当前仅 Windows 实现；合盖或手动睡眠仍可能让系统待机。
+- **定时启用与全局开关**：`armed` 是总开关；`enabled` 是每个定时自己的开关。关闭总开关不会清除各定时的启用状态；再次从右上角开启时可以勾选要启用的定时（初始状态来自这些 `enabled` 值）。被取消勾选的定时不参与窗口判断、不会触发，也不会为等待它而防休眠。
+- **关闭总开关**：停止监控、取消尚未进入不可撤销阶段的倒计时，并释放等待期间的防休眠请求；已在系统手里的最后几秒仍无法撤销。
 - 没有时间段＝全天生效。
 
 ### 什么算「活跃对话」
@@ -135,7 +143,7 @@ github:laose66/dsh-idle-shutdown
 | `/idle-shutdown cancel` | 撤销本次倒计时 |
 | `/idle-shutdown skip` | 撤销并跳过当前时间段 |
 | `/idle-shutdown now` | 立即开始一次倒计时（仍受开关、时间段、`dryRun` 约束） |
-| `/idle-shutdown reactivate [today\|count\|daily]` | 重新激活列表里第一条失效的持久时间段 |
+| `/idle-shutdown reactivate [once\|count\|daily]` | 重新激活列表里第一条失效的持久时间段（`today` 仍兼容为 `once`） |
 
 命令自身的日志记录不计入活动，看状态不会打断倒计时。
 
@@ -159,7 +167,7 @@ Windows 会合并后台计时器，定时器迟到几秒是正常的。插件同
 ### 提交链：先让系统接住，再让 DSH 退场
 
 1. 倒计时结束前 `closeLeadSeconds`（默认 3 秒）进入提交阶段，从此**不可撤销**：
-   - 记录时间段消耗（次数减一 / 今天已用 / 临时删除）；
+   - 记录时间段消耗（次数减一 / 仅一次已用 / 临时删除）；
    - **唤醒守卫**：提前约 3 秒启动，拿到 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` 并写出 marker 后才继续；
    - **Windows**：`shutdown /s /t ceil(剩余秒数)`（上限 = `closeLeadSeconds`）——系统持有截止时间，本进程或 DSH 退出都不影响它；
    - **DSH 不由插件退出**：这条命令本身就是那个"正常退出"——系统在整个会话结束时发 `WM_QUERYENDSESSION` + `WM_ENDSESSION`，Electron 收到后约 1 秒退出（实测），并且 `/t > 0` 隐含 `/f`，应用无法拖住关机。插件因此不持有任何"关掉 DSH"的代码，也就不会在关掉应用之后失去执行能力。
@@ -188,6 +196,8 @@ Windows 会合并后台计时器，定时器迟到几秒是正常的。插件同
 | Linux | `systemctl poweroff` | `systemd-inhibit --what=sleep` |
 
 > Windows 是完整支持并实测过的平台；macOS / Linux 完成了适配但**未在真机验证**。
+
+`keepAwakeInWindow` 的长驻守卫目前只在 Windows 实现：通过 PowerShell + WMI 启动隐藏进程，持有 `ES_SYSTEM_REQUIRED`，并用 stop 文件与 Host PID 存活检查保证窗口关闭、开关关闭或 DSH 退出后不残留。macOS/Linux 的同类长驻守卫尚未接入。
 
 ## 项目结构
 
@@ -229,6 +239,7 @@ jobs/终端   ─┘        │                                        │
 | `closeLeadSeconds` | `3` | 最后几秒交给系统关机命令，也是这几秒的时长（不可撤销窗口）。范围 **3–60 秒**；设置页可改 |
 | `tickSeconds` | `15` | 安全网评估间隔下限（实际 = `max(60s, 20×tickSeconds)`） |
 | `waitingGraceMinutes` | `10` | 等待用户/审批的回合在无新日志后还能阻止关机多久 |
+| `keepAwakeInWindow` | `true` | 窗口打开期间阻止系统空闲休眠；仅一次窗口在等待触发期间也保持唤醒。当前仅 Windows 生效；合盖/手动睡眠不受保护 |
 | `dryRun` | `false` | 只记录、不执行关机（仍会武装唤醒守卫并打印将要执行的命令，适合演练） |
 | `logMaxKB` / `logMaxFiles` | `256` / `3` | 持久日志的单代大小与代数上限 |
 | `tempMaxAgeMinutes` | `60` | 原子写临时文件的清理阈值 |
@@ -245,15 +256,15 @@ jobs/终端   ─┘        │                                        │
     armed: true
     idleMinutes: 10
     windows:
-      - { start: '12:30', end: '13:30', repeat: 'today', persistent: false }
+      - { start: '12:30', end: '13:30', repeat: 'once', persistent: false }
       - { start: '23:00', end: '07:00', repeat: 'count', remaining: 3, persistent: true }
 ```
 
 ## 状态文件与持久日志
 
-`<插件目录>/.dsh-idle-shutdown/dsh-idle-shutdown-state.json`（或 `stateFile`）记录：`version`、`armed`、`monitoring`、`windows`（完整模型）、`inWindow`、`opensInMinutes`、`idleSeconds`、`active`/`activeReasons`、`agents`、`pending`（`phase`、`window`、`remainingSeconds`、`graceSeconds`、`cancelSeconds`、`canCancel`）、`triggerCount`、`lastTrigger`、`lastCancel`、`lastSkip`、`lastConsume`、`lastExpire`、`lastReactivate`、`lastAbort`、`lastAction`、`lastSave`、`lastError`、`stats`、`files`。
+`<插件目录>/.dsh-idle-shutdown/dsh-idle-shutdown-state.json`（或 `stateFile`）记录：`version`、`armed`、`monitoring`、`windows`（完整模型）、`inWindow`、`windowsStale`、`opensInMinutes`、`idleSeconds`、`active`/`activeReasons`、`agents`、`pending`（`phase`、`window`、`remainingSeconds`、`graceSeconds`、`cancelSeconds`、`canCancel`）、`keepAwake`（长驻防休眠状态）、`lastBlocked`、`triggerCount`、`lastTrigger`、`lastCancel`、`lastSkip`、`lastConsume`、`lastExpire`、`lastReactivate`、`lastAbort`、`lastAction`、`lastSave`、`lastError`、`stats`、`files`。
 
-持久日志 `<插件目录>/.dsh-idle-shutdown/dsh-idle-shutdown.log` 逐行追加关键时间线（触发 / 取消 / 守卫 / 关机命令 / 冻结判定…），便于事后核对。
+持久日志 `<插件目录>/.dsh-idle-shutdown/dsh-idle-shutdown.log` 逐行追加关键时间线（监控启停 / 配置保存 / 窗口开闭 / 空闲阈值被窗口挡住 / 触发 / 取消 / 长驻防休眠 / 关机命令 / 冻结判定…），便于事后核对。
 
 卸载时这些文件会被一并删除（见「卸载」）；重载、禁用、重启 DSH 则保留。保留策略：状态文件就地原子覆盖；日志按 `logMaxFiles` 代 × `logMaxKB` 滚动，超限先删最老的一代；崩溃残留的 `*.tmp` 超过 `tempMaxAgeMinutes` 在启动时清理；只匹配本插件自己的文件名，**绝不动同目录的其他文件**。
 
@@ -291,7 +302,7 @@ macOS 上预期的行为与需要注意的点（未实测，所以按风险顺�
 - **Windows 完整支持并实测**；macOS / Linux 已适配但**未在真机验证**（见上一节的风险点）。
 - **DSH 不由插件退出**：关机命令本身就是那个"正常退出"（`WM_QUERYENDSESSION` → `WM_ENDSESSION`，`/t>0` 隐含 `/f`），插件里没有任何关闭应用的代码，因此插件先死也不影响动作，`dsh web` 也不会被误杀终端。
 - 提交阶段（最后 `closeLeadSeconds` 秒）不可撤销；用户自己 `shutdown /a` 不算"被撤销"（插件会据此收尾：守卫立即释放、倒计时 12 秒后清掉并记 `lastAbort`）。
-- 防休眠只是"不进入睡眠"，不是"锁屏/保持点亮"。
+- `keepAwakeInWindow` 只是用 `ES_SYSTEM_REQUIRED` 阻止**空闲睡眠**，不是锁屏或保持点亮；合盖、手动睡眠、系统策略或其他程序仍可能让机器进入待机。进入待机后插件无法触发，因此需要同时避免在窗口开始前就睡眠（例如接通电源或调整系统睡眠超时）。当前该功能仅 Windows 实现。
 - 只感知 DSH 内部的对话活动，不识别系统级键鼠活动；想临时不关机就点标题栏开关或撤销。
 - 插件被卸载时只取消尚未提交的倒计时。
 - **虚拟机时钟**：某些虚拟机里 vCPU 被暂停时单调时钟不走、RTC 照走，会被判定为"挂起"（日志会写 `the machine was suspended for 120s (wall clock only)`）。这只会推迟/取消动作，不会误关机；提交侧的阈值（迟到 5 秒 / 漂移 10 分钟）专门为此放宽。
@@ -302,13 +313,15 @@ macOS 上预期的行为与需要注意的点（未实测，所以按风险顺�
 node self-test.mjs     # 假 Host 自测：时间段模型、跳过、消耗、重新激活、平台计划、守卫脚本、冻结判定、状态文件；不触碰电源
 ```
 
-提交场景会真的启动一次唤醒守卫（Windows 上约 1.7 秒），并断言"先武装守卫、再把最后几秒交给 `shutdown.exe /s /t N`"。
+自测覆盖 `once` 的跨午夜矩阵（23:30 / 次日 00:01 / 06:59 / 07:01）、下一次 occurrence 锚定、临时窗口生命周期、`enabled` 定时的触发/跳过、窗口内/等待期间防休眠的守卫参数，以及关闭窗口时不会因空闲计时器空转。提交场景会真的启动一次唤醒守卫（Windows 上约 1.7 秒），并断言"先武装守卫、再把最后几秒交给 `shutdown.exe /s /t N`"。
 
 `verify-clock.ps1`（**需管理员**，因为要改系统时钟）用来一次性回答"`shutdown /t` 的倒计时按墙钟还是单调钟"：下达 `shutdown /s /t 120`，**然后**把时钟往回拨 1 小时（不重新下达），等过名义截止时间——机器还活着＝按墙钟（顺延 1 小时），机器自己关了＝按单调时钟。结论写进 verdict 文件，所以即使机器关掉也能事后查看；凡是能存活都会 `shutdown /a` 并恢复时钟。运行探针前请关掉标题栏开关。
 
 
 ## 版本变更
 
+- **2.5.0**：右上角开关从关闭切到开启时弹出多选定时清单（可勾选多个，已失效的勾选后自动重新激活）；时间段新增 `enabled` 字段，设置页每个时间段也可单独启用/停用；选中的定时才参与触发与等待期间防休眠。
+- **2.4.0**：`仅今天` 改为闹钟式 `仅一次`（跨午夜覆盖到次日，按当前/下一次 occurrence 锚定，支持旧 `today` 兼容）；新增 `keepAwakeInWindow`，在窗口内及仅一次等待触发期间用长驻隐藏进程阻止空闲休眠；增加失效窗口警告、`lastBlocked`/`keepAwake` 状态与更完整的持久日志；修复空闲阈值达到但窗口关闭时空闲定时器每 250ms 空转的问题。
 - **2.3.7**：开关移进标题栏，紧贴最小化按钮左侧，样式与系统按钮一致（实测标题菜单层 z-index 1100、#root static，高 z-index 即可浮在标题栏并接收点击）。
 - **2.3.6**：设置页内联进客户端包（`dsh-app://` 页面禁止动态 `import()` 自定义协议地址，分块请求必失败，这就是"设置页加载失败"）。开关移到标题栏下方右侧（标题栏由 DSH 画在根节点之上，放进标题栏会被盖住且点不到）。
 - **2.3.5**：修正开关尺寸——CSS 不能把两个长度相除，改为一律"长度 × 数字"。
