@@ -100,7 +100,7 @@ windows:
 
 ## 插件索引与市场
 
-- DSH 本身不内置中心商店或索引源；“发现”页读取你添加的索引源。官方说明见 [DSH 插件索引指南](https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/user/guide/plugin-market.zh.md)。
+- DSH 本身不内置中心商店或索引源；“发现”页读取你添加的索引源。官方说明见 [DSH 插件索引指南](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/plugin-market.zh.md)。
 - `https://whoishuhu.github.io/dsh-plugin-index/index.json` 会根据 GitHub `dsh-plugin` topic 自动收录可安装插件；收录不等于审核，安装前核对确认框来源。
 - `dsh-market` 使用社区 [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 的精选目录；收录流程见该仓库的 `contributing.md`。这两个索引相互独立。
 - 本插件以 `laose66/dsh-idle-shutdown` 为规范上游仓库；新的功能版本需要先合并到上游，索引才会在刷新后显示新版本。

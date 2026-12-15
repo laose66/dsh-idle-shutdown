@@ -46,7 +46,7 @@ https://whoishuhu.github.io/dsh-plugin-index/index.json
 
 本仓库带有 `dsh-plugin` GitHub topic，会被该 `dsh-plugin` 索引自动收录；收录由外部索引维护，收录状态与版本以索引为准。`dsh-market` 使用的精选目录则由社区 [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 维护，遵循其收录流程。
 
-> DSH 官方文档说明：DSH 不内置任何索引源，索引是第三方内容；安装前请核对确认框里的来源。参见 [DSH 插件索引说明](https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/user/guide/plugin-market.zh.md)。
+> DSH 官方文档说明：DSH 不内置任何索引源，索引是第三方内容；安装前请核对确认框里的来源。参见 [DSH 插件索引说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/plugin-market.zh.md)。
 
 ### 从 GitHub / 固定版本安装
 
