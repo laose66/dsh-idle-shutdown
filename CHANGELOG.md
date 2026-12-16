@@ -2,6 +2,18 @@
 
 本项目的用户可见变更记录。版本号遵循语义化版本；格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 
+## [2.6.0] - 2026-12-17
+
+### 新增
+
+- 新增配置项 `waitingForUserCountsAsIdle`（默认 `false`）。开启后，会话在 `ask_user_question` 等待回答、`exit_plan_mode` 等待计划确认，或 `approval/asked` 等待权限批准/拒绝时，视作空闲并从最后一次活动起照常计算空闲阈值，不再因为未完成的步骤一直阻止关机。
+- 该开关会同时识别待回答的 `tool/call` 与未配对的 `approval/asked`；如果启用时问题已经打开，会从当前未结束回合的 Session 事件重建等待状态。设置页也提供同样的开关。
+- Agent 状态行新增 `waitingForUser` / `pendingUserWait` 诊断字段；配置快照新增 `waitingForUserCountsAsIdle`。
+
+### 修复
+
+- 在会话事件处理里实际记录 `lastEventType`，使 `waitingGraceMinutes` 对以 `assistant/message` 结束的等待回合按文档生效。
+
 ## [2.5.0] - 2026-12-15
 
 ### 新增

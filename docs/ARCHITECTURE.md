@@ -41,6 +41,12 @@ jobs/终端   ─┘        │
 
 “活跃”只看 DSH 内部的对话事件和 Agent 状态；鼠标键盘活动不算。会话标题、检查点等簿记事件不刷新空闲计时，避免用户离开后被后台记录无限推迟。
 
+### 等待用户回答/批准
+
+`waitingForUserCountsAsIdle` 默认为 `false`。开启时，事件监听会记录未返回的 `ask_user_question` / `exit_plan_mode` 工具调用、以及 `approval/asked` 到 `approval/decided` 之间的待定审批；`classifyAgent` 在未结束回合内优先把这类状态视作空闲，因此 `running-step` 不再阻止关机。后台任务、终端活动和排队输入仍分别产生自己的忙碌原因。
+
+实时事件会增量维护这些集合；如果打开开关或重载时问题已经存在，`reconcileTree` 会从当前未结束回合的 Session 事件重建等待状态（只读取当前 open turn，避免旧审批泄漏到新回合）。开启该选项时，树扫描也不会在第一个“看起来忙碌”的父 Agent 上提前停止，确保等待中的提问/审批能被识别。会话事件处理同时更新 `lastEventType`，所以最后一条事件为 `assistant/message` 的等待回合会按 `waitingGraceMinutes` 处理。
+
 ## 挂起与时钟识别
 
 Windows 会合并后台计时器，定时器迟到几秒是正常的。插件同时记录墙钟与 `hrtime` 单调时钟：

@@ -22,7 +22,8 @@
 | `closeLeadSeconds` | `3` | 最后进入不可撤销提交阶段的秒数；范围 3–60。Windows 由系统持有截止时间，macOS/Linux 到点执行 |
 | `keepAwakeInWindow` | `true` | 在窗口打开期间阻止系统空闲休眠；仅一次窗口在等待触发期间也保持唤醒；当前仅 Windows 实现 |
 | `tickSeconds` | `15` | 安全网评估间隔下限；实际间隔为 `max(60s, 20 × tickSeconds)` |
-| `waitingGraceMinutes` | `10` | 等待用户批准/回答的回合在无新日志后还能阻止关机多久 |
+| `waitingGraceMinutes` | `10` | 最后会话事件为 `assistant/message` 的等待回合在无新日志后还能阻止关机多久 |
+| `waitingForUserCountsAsIdle` | `false` | 开启后，未返回的 `ask_user_question` / `exit_plan_mode` 调用、待决定审批和 `assistant/message` 等待回合直接视作空闲；后台任务、终端、排队输入仍算忙碌。可热改，设置页提供开关 |
 | `dryRun` | `false` | 只记录决策和将要执行的命令，不真正关机；仍会武装唤醒守卫 |
 | `logMaxKB` | `256` | 单代日志最大 KB 数 |
 | `logMaxFiles` | `3` | 日志滚动保留的代数上限（0–10） |
@@ -57,6 +58,7 @@
     enabled: true
     armed: true
     keepAwakeInWindow: true
+    waitingForUserCountsAsIdle: true
     idleMinutes: 10
     warningSeconds: 60
     windows:
@@ -87,7 +89,7 @@
 
 - 基础：`version`、`pid`、`runtime`、`armed`、`monitoring`、`updatedAt`、`windows`。
 - 时间判定：`inWindow`、`opensInMinutes`、`windowsStale`、`idleSeconds`、`lastActivityAt`。
-- 活跃判定：`active`、`activeReasons`、`agents`、`agentCount`、`activeCount`、`pendingInput`。
+- 活跃判定：`active`、`activeReasons`、`agents`、`agentCount`、`activeCount`、`pendingInput`。每个 Agent 行还带有 `waitingForUser` 与 `pendingUserWait`，用于区分“执行中”和“等待用户回答/审批”；配置快照中带 `waitingForUserCountsAsIdle`。
 - 倒计时：`pending`（`phase`、`window`、`remainingSeconds`、`graceSeconds`、`cancelSeconds`、`canCancel`）。
 - 防休眠：`keepAwake`（`active`、`how`、`pid`、`targetEnd`、`reason` 等）。
 - 历史与诊断：`triggerCount`、`lastTrigger`、`lastCancel`、`lastSkip`、`lastConsume`、`lastExpire`、`lastReactivate`、`lastAbort`、`lastAction`、`lastBlocked`、`lastSave`、`lastError`、`stats`、`files`。

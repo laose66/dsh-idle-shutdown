@@ -149,6 +149,8 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
       'timing.graceHint': '倒计时最后 N 秒会交给系统关机命令，这几秒无法撤销，用来保证 DSH 关闭后关机仍然发生；默认 3 秒。',
       'timing.keepAwake': '等待触发时阻止系统自动休眠',
       'timing.keepAwakeHint': '开启后，在有效时间段内、以及已设置的“仅一次”生效前，保持系统不因空闲而睡眠（不点亮屏幕）。合盖或手动睡眠仍可能让系统休眠；当前仅在 Windows 生效。',
+      'timing.waitingAsIdle': '等待用户回答/批准时也视作空闲',
+      'timing.waitingAsIdleHint': '开启后，会话在提问、等待计划确认或等待权限批准时不再阻止关机；空闲计时仍从最后一次会话活动开始。后台任务、终端活动和排队输入仍视为忙碌。',
       'windows.note.inert': '已失效，重新选择即激活',
       'windows.reactivatePick': '已失效：重新选择重复方式即可重新激活',
       'windows.add': '添加时间段',
@@ -238,6 +240,8 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
       'timing.graceHint': 'The last N seconds run inside the system shutdown command, so they can no longer be undone; that is what keeps the action alive once DSH is closed. Default 3 s.',
       'timing.keepAwake': 'Prevent idle sleep while waiting to act',
       'timing.keepAwakeHint': 'Hold the system awake while an eligible window is open or a one-shot occurrence is waiting to start (without lighting the display). Closing the lid or sleeping manually can still suspend it; currently Windows only.',
+      'timing.waitingAsIdle': 'Treat waiting for the user as idle',
+      'timing.waitingAsIdleHint': 'When on, an agent asking a question, waiting for a plan review, or waiting for approval no longer blocks shutdown. The idle clock still starts from the last activity. Jobs, terminals, and queued input still count as busy.',
       'windows.note.inert': 'inactive - pick a repeat type to re-activate',
       'windows.reactivatePick': 'Inactive: pick a repeat type to re-activate it',
       'windows.hint': 'The action can only fire inside these ranges. Write an overnight range directly, such as 23:00 to 07:00. No range means all day.',
@@ -1134,6 +1138,7 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
     // The last seconds belong to the OS command itself: they cannot be undone.
     const [closeLeadSeconds, setCloseLeadSeconds] = React.useState(3)
     const [keepAwakeInWindow, setKeepAwakeInWindow] = React.useState(true)
+    const [waitingForUserCountsAsIdle, setWaitingForUserCountsAsIdle] = React.useState(false)
     const [error, setError] = React.useState(null)
     const [saved, setSaved] = React.useState(false)
     const [busy, setBusy] = React.useState(false)
@@ -1143,6 +1148,9 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
       setArmed(next.armed === true)
       const timing = next.config ?? {}
       if (typeof timing.keepAwakeInWindow === 'boolean') setKeepAwakeInWindow(timing.keepAwakeInWindow)
+      if (typeof timing.waitingForUserCountsAsIdle === 'boolean') {
+        setWaitingForUserCountsAsIdle(timing.waitingForUserCountsAsIdle)
+      }
       // The title-bar picker can change the window list while Settings is
       // mounted. Refresh the draft only while the user has not touched it, so a
       // later Save cannot silently undo the picker's selection.
@@ -1167,6 +1175,9 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
       if (Number.isFinite(Number(timing.warningSeconds))) setWarningSeconds(Number(timing.warningSeconds))
       if (Number.isFinite(Number(timing.closeLeadSeconds))) setCloseLeadSeconds(Number(timing.closeLeadSeconds))
       if (typeof timing.keepAwakeInWindow === 'boolean') setKeepAwakeInWindow(timing.keepAwakeInWindow)
+      if (typeof timing.waitingForUserCountsAsIdle === 'boolean') {
+        setWaitingForUserCountsAsIdle(timing.waitingForUserCountsAsIdle)
+      }
       setError(null)
     }, [])
 
@@ -1242,6 +1253,7 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
       setWarningSeconds(60)
       setCloseLeadSeconds(3)
       setKeepAwakeInWindow(true)
+      setWaitingForUserCountsAsIdle(false)
       setWindows([{ start: '23:00', end: '07:00', repeat: 'daily', persistent: true }])
     }
 
@@ -1448,6 +1460,37 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
           '开启后，在有效时间段内保持系统不因空闲而睡眠（不点亮屏幕）。合盖或手动睡眠仍可能让系统休眠；当前仅在 Windows 生效。',
         ),
       ),
+      h(
+        'div',
+        { className: 'isw-row' },
+        h('span', { className: 'isw-label' }, label('timing.waitingAsIdle', '等待用户回答/批准时也视作空闲')),
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': waitingForUserCountsAsIdle,
+            'aria-label': label('timing.waitingAsIdle', '等待用户回答/批准时也视作空闲'),
+            className: 'isw-switch',
+            disabled: busy,
+            onClick: () => {
+              setSaved(false)
+              const next = !waitingForUserCountsAsIdle
+              setWaitingForUserCountsAsIdle(next)
+              save({ waitingForUserCountsAsIdle: next }, { keepDrafts: true })
+            },
+          },
+          h('span', { className: 'isw-knob' }),
+        ),
+      ),
+      h(
+        'p',
+        { className: 'isw-hint' },
+        label(
+          'timing.waitingAsIdleHint',
+          '开启后，会话在提问、等待计划确认或等待权限批准时不再阻止关机；空闲计时仍从最后一次会话活动开始。后台任务、终端活动和排队输入仍视为忙碌。',
+        ),
+      ),
       h('p', { className: 'isw-hint' }, `${t('timing.idleHint')}\n${t('timing.warningHint')}\n${label('timing.graceHint', '倒计时最后 N 秒交给系统关机命令，这几秒无法撤销，用来保证 DSH 关闭后关机仍然发生；默认 3 秒。')}`),
       h('p', { className: 'isw-title' }, t('windows.title')),
       h(
@@ -1615,6 +1658,7 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
                 closeLeadSeconds: Math.floor(Number(closeLeadSeconds)),
                 armed,
                 keepAwakeInWindow,
+                waitingForUserCountsAsIdle,
               }
               // Send the window list only after a local edit. Otherwise a
               // mounted Settings page would overwrite enabled flags changed by

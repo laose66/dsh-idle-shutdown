@@ -43,6 +43,7 @@ import {
   computeExpiresAt,
   consumeWindow,
   isConversationEvent,
+  isWaitingForUserTool,
   localDateKey,
   normalizeWindows,
   parseTimeOfDay,
@@ -81,11 +82,17 @@ equal('defaults: idleMinutes', defaults.idleMinutes, 30)
 equal('defaults: warningSeconds', defaults.warningSeconds, 60)
 equal('defaults: tickSeconds', defaults.tickSeconds, 15)
 equal('defaults: waitingGraceMinutes', defaults.waitingGraceMinutes, 10)
+equal('defaults: waiting for the user is not idle', defaults.waitingForUserCountsAsIdle, false)
 equal('defaults: armed', defaults.armed, true)
 equal('defaults: windows', defaults.windows, DEFAULT_WINDOWS)
 equal('defaults: dryRun', defaults.dryRun, false)
 equal('defaults: keep the system awake inside a window', defaults.keepAwakeInWindow, true)
 equal('config: keepAwakeInWindow can be switched off', resolveConfig({ keepAwakeInWindow: false }).keepAwakeInWindow, false)
+equal(
+  'config: waiting for the user can count as idle',
+  resolveConfig({ waitingForUserCountsAsIdle: true }).waitingForUserCountsAsIdle,
+  true,
+)
 // The last seconds of the countdown belong to the OS command: three of them are
 // enough for DSH to leave and too few to be a second, uncontrollable countdown.
 equal('defaults: the OS grace is three seconds', defaults.closeLeadSeconds, DEFAULT_OS_GRACE_SECONDS)
@@ -506,6 +513,9 @@ equal('event: unknown type counts', isConversationEvent('some/unseen-event'), tr
 equal('event: plugin record ignored', isConversationEvent('plugin:title'), false)
 equal('event: session title ignored', isConversationEvent('session/title-updated'), false)
 equal('event: status command ignored', isConversationEvent('command/run'), false)
+equal('waiting tool: ask_user_question', isWaitingForUserTool('ask_user_question'), true)
+equal('waiting tool: plan review', isWaitingForUserTool('exit_plan_mode'), true)
+equal('waiting tool: ordinary work is not a waiting tool', isWaitingForUserTool('bash'), false)
 
 const graceMs = 10 * 60_000
 const now = 1_000_000_000
@@ -519,6 +529,47 @@ check(
 check(
   'agent: a turn waiting on the user stops blocking after the grace window',
   classifyAgent({ ...base, lastActivityAt: now - graceMs - 1 }) === null,
+)
+check(
+  'agent: a pending user question still blocks when the option is off',
+  classifyAgent({
+    ...base,
+    openStep: true,
+    running: true,
+    pendingUserWait: true,
+    waitingForUserCountsAsIdle: false,
+    lastActivityAt: now - 60 * 60_000,
+  }) === 'running-step',
+)
+check(
+  'agent: a pending user question is idle when the option is on',
+  classifyAgent({
+    ...base,
+    openStep: true,
+    running: true,
+    pendingUserWait: true,
+    waitingForUserCountsAsIdle: true,
+    lastActivityAt: now - 60_000,
+  }) === null,
+)
+check(
+  'agent: an assistant-message wait is idle when the option is on',
+  classifyAgent({
+    ...base,
+    waitingForUser: true,
+    waitingForUserCountsAsIdle: true,
+    lastActivityAt: now - 60_000,
+  }) === null,
+)
+check(
+  'agent: the option does not override an ordinary running step',
+  classifyAgent({
+    ...base,
+    openStep: true,
+    running: true,
+    waitingForUserCountsAsIdle: true,
+    lastActivityAt: now - 60 * 60_000,
+  }) === 'running-step',
 )
 
 // Per-Agent grace: executing agents need no timer, waiting agents get the full
@@ -933,6 +984,98 @@ try {
   await queued.run('cancel')
 } finally {
   queued.dispose()
+}
+// Waiting for a human answer/approval is idle only when explicitly enabled.
+const waitingStatePath = join(workdir, 'state-waiting-user.json')
+const waitingHost = startHost(
+  {
+    ...hostConfig,
+    windows: [{ start: '00:00', end: '23:59', repeat: 'daily', persistent: true }],
+    idleMinutes: 0.05,
+    warningSeconds: 6,
+    waitingForUserCountsAsIdle: true,
+    stateFile: waitingStatePath,
+  },
+  waitingStatePath,
+)
+try {
+  await sleep(400)
+  const waitingSession = { id: 'w1', seq: 4, header: { createdAt: Date.now() } }
+  waitingHost.sessions.set('w1', waitingSession)
+  waitingHost.live.agents = [{ id: 'w1' }]
+  waitingHost.live.turns.set('w1', {
+    openTurnStartSeq: 1,
+    lastStepStartSeq: 2,
+    lastStepBoundary: { kind: 'start', seq: 2 },
+    lastTurn: 1,
+  })
+  waitingHost.emit('agent/status', { agent: { id: 'w1' }, status: 'running' })
+  waitingHost.emit('session/event', waitingSession, {
+    type: 'tool/call',
+    seq: 2,
+    time: Date.now(),
+    data: { name: 'ask_user_question', callId: 'ask-1' },
+  })
+  await sleep(4300)
+  const waitingIdle = waitingHost.state()
+  check(
+    'waiting user: a pending question counts as idle with the option on',
+    waitingIdle.active === false,
+    JSON.stringify(waitingIdle.activeReasons),
+  )
+  equal('waiting user: a countdown starts despite the open question step', waitingIdle.pending?.phase, 'countdown')
+  await waitingHost.run('cancel')
+  await sleep(200)
+  waitingHost.emit('session/event', waitingSession, {
+    type: 'tool/result',
+    seq: 3,
+    time: Date.now(),
+    data: { message: { source: { kind: 'tool', callId: 'ask-1' } } },
+  })
+  await sleep(4300)
+  const afterAnswer = waitingHost.state()
+  check(
+    'waiting user: answering closes the wait and the running step blocks again',
+    afterAnswer.pending === null && afterAnswer.activeReasons.includes('running-step:w1'),
+    JSON.stringify({ pending: afterAnswer.pending, reasons: afterAnswer.activeReasons }),
+  )
+
+  // The option also rebuilds an already-open approval from the Session log.
+  const approvalSession = {
+    id: 'w2',
+    seq: 6,
+    header: { createdAt: Date.now() },
+    snapshotEvents: () => [
+      { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 1 } },
+      { type: 'tool/call', seq: 2, time: Date.now(), data: { name: 'bash', callId: 'bash-1', arguments: '{}' } },
+      {
+        type: 'approval/asked',
+        seq: 3,
+        time: Date.now(),
+        data: { id: 'approval-1', toolName: 'bash', callId: 'bash-1' },
+      },
+    ],
+  }
+  waitingHost.sessions.set('w2', approvalSession)
+  waitingHost.live.agents = [{ id: 'w2' }]
+  waitingHost.live.turns.set('w2', {
+    openTurnStartSeq: 1,
+    lastStepStartSeq: 2,
+    lastStepBoundary: { kind: 'start', seq: 2 },
+    lastTurn: 1,
+  })
+  waitingHost.emit('agent/status', { agent: { id: 'w2' }, status: 'running' })
+  await sleep(4300)
+  const replayed = waitingHost.state()
+  check(
+    'waiting user: an already-open approval is rebuilt from the Session',
+    replayed.active === false,
+    JSON.stringify(replayed.activeReasons),
+  )
+  equal('waiting user: the replayed approval also allows a countdown', replayed.pending?.phase, 'countdown')
+  await waitingHost.run('cancel')
+} finally {
+  waitingHost.dispose()
 }
 // Armed reminders are recorded, never obeyed: a reminder stays armed long after
 // the AI finished, so it must not keep the machine on.

@@ -1,6 +1,6 @@
 {
   "name": "dsh-idle-shutdown",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "DeepSeek Harness plugin: idle shutdown with daily, one-shot, or counted time windows, cancellable countdowns, and keep-awake protection. / DSH 空闲关机：支持每天、仅一次或限次数时间段，可撤销倒计时和等待期间防休眠。",
   "type": "module",
   "license": "MIT",

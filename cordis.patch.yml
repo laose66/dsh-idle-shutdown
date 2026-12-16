@@ -28,6 +28,10 @@
         # How long a turn that waits for the user (pending approval/question)
         # keeps blocking once its Session stops committing events.
         waitingGraceMinutes: 10
+        # When true, a conversation waiting for the user (an open
+        # ask_user_question / plan review, or a pending approval) counts as idle
+        # immediately instead of blocking the shutdown.
+        waitingForUserCountsAsIdle: false
         # The last seconds of the countdown, owned by `shutdown /s /t <n>`.
         # Range 3-60; from these seconds on the action can no longer be undone.
         closeLeadSeconds: 3

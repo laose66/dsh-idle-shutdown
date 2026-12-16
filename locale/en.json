@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Idle shutdown",
-    "description": "Shuts the PC down when every conversation has been idle inside the windows you set; a one-shot window behaves like an alarm, idle sleep is held off while waiting, and the title-bar switch lets you pick which timers to enable. DSH is closed by that shutdown."
+    "description": "Shuts the PC down when every conversation has been idle inside the windows you set; a one-shot window behaves like an alarm, idle sleep is held off while waiting, the title-bar switch lets you pick which timers to enable, and an optional switch treats waiting for the user as idle. DSH is closed by that shutdown."
   }
 }

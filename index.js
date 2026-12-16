@@ -793,6 +793,19 @@ export function isConversationEvent(type) {
 }
 
 /**
+ * Tool calls that block on a human answer or plan review rather than doing work.
+ *
+ * `ask_user_question` asks one or more questions; `exit_plan_mode` waits for a
+ * plan review. Pending approvals are tracked separately from `approval/asked`.
+ *
+ * @param name - tool call name from a `tool/call` Session event.
+ * @returns whether the call is waiting for the user.
+ */
+export function isWaitingForUserTool(name) {
+  return name === 'ask_user_question' || name === 'exit_plan_mode'
+}
+
+/**
  * How far the wall clock may run ahead of the monotonic clock before the two
  * are treated as a suspend/resume rather than ordinary timer lateness.
  *
@@ -882,6 +895,15 @@ export function agentGraceMs(facts) {
 
 export function classifyAgent(facts) {
   if (!facts.openTurn) return null
+  // The opt-in waiting mode intentionally overrides the running-step state: an
+  // open ask_user_question / exit_plan_mode call, a pending approval, or an
+  // assistant-message wait is a request for the human, not active work.
+  if (
+    facts.waitingForUserCountsAsIdle === true &&
+    (facts.pendingUserWait === true || facts.waitingForUser === true)
+  ) {
+    return null
+  }
   // A step that is still open while the driver reports running is a model
   // request or tool call in flight; that is busy by state, not by a timer.
   if (facts.openStep && facts.running) return 'running-step'
@@ -916,6 +938,9 @@ export function resolveConfig(raw) {
     warningSeconds: Math.min(MAX_WARNING_SECONDS, Math.max(0, Math.floor(number(source.warningSeconds, 60)))),
     tickSeconds: Math.max(2, Math.floor(number(source.tickSeconds, 15))),
     waitingGraceMinutes: Math.max(0, number(source.waitingGraceMinutes, 10)),
+    // Optional: treat a session that is waiting for a human answer, plan review
+    // or approval as idle. Off by default to keep the conservative behavior.
+    waitingForUserCountsAsIdle: boolean(source.waitingForUserCountsAsIdle, false),
     // DSH is closed by the shutdown itself, so there is no close-first knob and\r
     // no second action to choose.\r
     action: 'shutdown',
@@ -983,6 +1008,8 @@ export const Config = Schema?.object({
   keepAwakeInWindow: Schema.boolean().default(true).volatile(),
   tickSeconds: Schema.number().step(1).min(2).default(15),
   waitingGraceMinutes: Schema.number().min(0).default(10),
+  /** Treat a session waiting for a user answer, plan review or approval as idle. */
+  waitingForUserCountsAsIdle: Schema.boolean().default(false).volatile(),
   action: Schema.union(ACTIONS).default('shutdown'),
   closeLeadSeconds: Schema.number().step(1).min(MIN_OS_GRACE_SECONDS).max(MAX_OS_GRACE_SECONDS).default(DEFAULT_OS_GRACE_SECONDS),
   logMaxKB: Schema.number().step(1).min(0).default(256),
@@ -1031,6 +1058,9 @@ export function apply(ctx, rawConfig) {
   const currentGate = (time) => windowStateAt(new Date(time), currentWindows())
   /** Hold an OS power request while an eligible window is open. */
   const currentKeepAwakeInWindow = () => live('keepAwakeInWindow', config.keepAwakeInWindow) === true
+  /** Whether explicit user-question/approval waits should count as idle. */
+  const currentWaitingForUserCountsAsIdle = () =>
+    live('waitingForUserCountsAsIdle', config.waitingForUserCountsAsIdle) === true
   /** Idle wait, live: the Settings page can change it without a restart. */
   const currentIdleMinutes = () =>
     Math.min(
@@ -1201,11 +1231,29 @@ export function apply(ctx, rawConfig) {
         if (id === undefined) return
         const key = String(id)
         const type = event?.type
-        if (type === 'turn/start') turnOpen.set(key, true)
-        else if (type === 'turn/end') turnOpen.set(key, false)
-        else if (type === 'step/start') stepOpen.set(key, true)
+        if (type === 'turn/start') {
+          turnOpen.set(key, true)
+          clearPendingUserWait(key)
+        } else if (type === 'turn/end') {
+          turnOpen.set(key, false)
+          clearPendingUserWait(key)
+        } else if (type === 'step/start') stepOpen.set(key, true)
         else if (type === 'step/end') stepOpen.set(key, false)
+
+        if (type === 'tool/call') {
+          if (isWaitingForUserTool(event?.data?.name)) {
+            rememberPending(pendingQuestionCalls, key, event?.data?.callId)
+          }
+        } else if (type === 'tool/result') {
+          forgetPending(pendingQuestionCalls, key, toolResultCallId(event))
+        } else if (type === 'approval/asked') {
+          rememberPending(pendingApprovals, key, event?.data?.id)
+        } else if (type === 'approval/decided') {
+          forgetPending(pendingApprovals, key, event?.data?.id)
+        }
+
         if (!isConversationEvent(type)) return
+        lastEventType.set(key, type)
         noteActivity(id)
       }),
       ctx.on('agent/created', (payload) => {
@@ -1221,6 +1269,7 @@ export function apply(ctx, rawConfig) {
         lastEventType.delete(key)
         lastSeq.delete(key)
         lastTurnSeen.delete(key)
+        clearPendingUserWait(key)
         noteActivity()
       }),
       ctx.on('agent/status', (payload) => {
@@ -1256,7 +1305,50 @@ export function apply(ctx, rawConfig) {
   const lastTurnSeen = new Map()
   /** Last seen Session log offset per Agent; an unchanged offset cannot change turn state. */
   const lastSeq = new Map()
+  /**
+   * Agent id -> open `ask_user_question` / `exit_plan_mode` call ids, and
+   * Agent id -> pending `approval/asked` ids. These are the states that look
+   * like an executing step to the driver but are really waiting for a human.
+   */
+  const pendingQuestionCalls = new Map()
+  const pendingApprovals = new Map()
   let jobEventsLive = false
+  let lastWaitingOption = false
+
+  const rememberPending = (store, id, key) => {
+    if (key === undefined || key === null) return
+    let set = store.get(id)
+    if (set === undefined) store.set(id, (set = new Set()))
+    set.add(String(key))
+  }
+
+  const forgetPending = (store, id, key) => {
+    if (key === undefined || key === null) return
+    const set = store.get(id)
+    if (set === undefined) return
+    set.delete(String(key))
+    if (set.size === 0) store.delete(id)
+  }
+
+  const clearPendingUserWait = (id) => {
+    pendingQuestionCalls.delete(id)
+    pendingApprovals.delete(id)
+  }
+
+  /** Is this Agent currently blocked on a user answer, plan review or approval? */
+  const hasPendingUserWait = (id) =>
+    (pendingQuestionCalls.get(id)?.size ?? 0) > 0 || (pendingApprovals.get(id)?.size ?? 0) > 0
+
+  /** The callId carried by a tool/result, across current/older message shapes. */
+  const toolResultCallId = (event) => {
+    const data = event?.data
+    return (
+      data?.message?.source?.callId ??
+      data?.message?.toolCallId ??
+      data?.callId ??
+      data?.toolCallId
+    )
+  }
 
   /** Subscribe to job lifecycle events; falls back to querying when absent. */
   const subscribeJobEvents = () => {
@@ -1309,6 +1401,57 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * Rebuild pending user waits for one Agent from its current open turn.
+   *
+   * Live Session events keep these sets current. This replay is the fallback
+   * for enabling the option while a question is already open, and for any
+   * missed event. Only events from the current open turn are read so an old
+   * question or approval cannot leak into a later turn.
+   */
+  const syncPendingUserWaitFromSession = (id, session, openTurnStartSeq) => {
+    if (typeof session?.snapshotEvents !== 'function') return false
+    const start = Number(openTurnStartSeq)
+    if (openTurnStartSeq === null || openTurnStartSeq === undefined || !Number.isFinite(start)) return false
+    let events
+    try {
+      events = session.snapshotEvents()
+    } catch {
+      return false
+    }
+    if (!Array.isArray(events)) return false
+
+    const calls = new Set()
+    const approvals = new Set()
+    let lastType
+    for (const event of events) {
+      const seq = Number(event?.seq)
+      if (Number.isFinite(seq) && seq < start) continue
+      const type = event?.type
+      if (isConversationEvent(type)) lastType = type
+      if (type === 'tool/call') {
+        if (isWaitingForUserTool(event?.data?.name) && event?.data?.callId !== undefined) {
+          calls.add(String(event.data.callId))
+        }
+      } else if (type === 'tool/result') {
+        const callId = toolResultCallId(event)
+        if (callId !== undefined && callId !== null) calls.delete(String(callId))
+      } else if (type === 'approval/asked') {
+        if (event?.data?.id !== undefined) approvals.add(String(event.data.id))
+      } else if (type === 'approval/decided') {
+        if (event?.data?.id !== undefined) approvals.delete(String(event.data.id))
+      }
+    }
+
+    if (calls.size > 0) pendingQuestionCalls.set(id, calls)
+    else pendingQuestionCalls.delete(id)
+    if (approvals.size > 0) pendingApprovals.set(id, approvals)
+    else pendingApprovals.delete(id)
+    if (lastType !== undefined) lastEventType.set(id, lastType)
+    else lastEventType.delete(id)
+    return true
+  }
+
+  /**
    * Authoritative refresh of turn/step/job state.
    *
    * Two cheap shortcuts keep this off the hot path:
@@ -1325,6 +1468,13 @@ export function apply(ctx, rawConfig) {
   const reconcileTree = (options = {}) => {
     const agentsService = service('agents')
     const sessionsService = service('sessions')
+    const waitingAsIdle = currentWaitingForUserCountsAsIdle()
+    // Switching the option on must not reuse the old "unchanged log" shortcut:
+    // a question may already be open and waiting in the current turn.
+    if (waitingAsIdle !== lastWaitingOption) {
+      lastWaitingOption = waitingAsIdle
+      lastSeq.clear()
+    }
     let agents = []
     try {
       agents = agentsService?.list?.() ?? []
@@ -1377,6 +1527,13 @@ export function apply(ctx, rawConfig) {
       turnOpen.set(id, turn?.openTurnStartSeq !== null && turn?.openTurnStartSeq !== undefined)
       stepOpen.set(id, turn?.lastStepBoundary?.kind === 'start')
       if (turn?.lastTurn !== undefined && turn?.lastTurn !== null) lastTurnSeen.set(id, turn.lastTurn)
+      if (waitingAsIdle) {
+        if (turnOpen.get(id)) {
+          syncPendingUserWaitFromSession(id, session, turn?.openTurnStartSeq)
+        } else {
+          clearPendingUserWait(id)
+        }
+      }
       if (Number.isFinite(seq)) lastSeq.set(id, seq)
       if (options.stopOnBusy !== false && entry.depth === 0 && trackedBusy(id)) {
         state.stats.reconcileExits += 1
@@ -1483,6 +1640,7 @@ export function apply(ctx, rawConfig) {
     const deep = options.deep !== false
     const time = Date.now()
     const force = options.force === true || options.reconcile === true
+    const waitingAsIdle = currentWaitingForUserCountsAsIdle()
     const reconcileNow = force || !eventsProveIdle(time)
     const reasons = []
     const rows = []
@@ -1497,7 +1655,10 @@ export function apply(ctx, rawConfig) {
       agents = []
     }
 
-    if (reconcileNow) reconcileTree({ stopOnBusy: !force })
+    // With the option on, a busy-looking open step may actually be a pending
+    // ask_user_question / plan review / approval: keep walking the tree so those
+    // interactions are identified before the early-exit shortcut can hide them.
+    if (reconcileNow) reconcileTree({ stopOnBusy: !force && !waitingAsIdle })
     else state.stats.fastPathSkips += 1
 
     const jobsByOwner = new Map()
@@ -1515,8 +1676,19 @@ export function apply(ctx, rawConfig) {
       const running = status === undefined ? openStep : status !== NOT_RUNNING
       const lastActivityAt = sessionActivity.get(id) ?? state.startedAt
       const waitingForUser = lastEventType.get(id) === 'assistant/message'
+      const pendingUserWait = hasPendingUserWait(id)
       const agentGrace = agentGraceMs({ openStep, running, waitingForUser, graceMs, shortGraceMs: SHORT_GRACE_MS })
-      const reason = classifyAgent({ now: time, graceMs: agentGrace, lastActivityAt, openTurn, openStep, running })
+      const reason = classifyAgent({
+        now: time,
+        graceMs: agentGrace,
+        lastActivityAt,
+        openTurn,
+        openStep,
+        running,
+        waitingForUser,
+        pendingUserWait,
+        waitingForUserCountsAsIdle: waitingAsIdle,
+      })
 
       const jobs = deep ? (jobsByOwner.get(id) ?? 0) : 0
       if (jobs > 0) reasons.push(`job:${id}`)
@@ -1550,6 +1722,8 @@ export function apply(ctx, rawConfig) {
         jobs,
         pendingInput,
         terminal,
+        waitingForUser: waitingForUser || pendingUserWait,
+        pendingUserWait,
         active: reason !== null || jobs > 0 || terminal || pendingInput > 0,
       })
     }
@@ -1881,6 +2055,7 @@ export function apply(ctx, rawConfig) {
         closeLeadSeconds: osGraceSeconds(),
         osOwnsCountdown: osOwnsCountdown(),
         waitingGraceMinutes: config.waitingGraceMinutes,
+        waitingForUserCountsAsIdle: currentWaitingForUserCountsAsIdle(),
         keepAwakeInWindow: currentKeepAwakeInWindow(),
         dryRun: config.dryRun,
       },
@@ -1976,6 +2151,7 @@ export function apply(ctx, rawConfig) {
       payload.config?.idleMinutes,
       payload.config?.warningSeconds,
       payload.config?.keepAwakeInWindow,
+      payload.config?.waitingForUserCountsAsIdle,
       payload.config?.dryRun,
       payload.windowsStale,
       JSON.stringify(payload.keepAwake ?? null),
@@ -3207,6 +3383,9 @@ export function apply(ctx, rawConfig) {
             const patch = {}
             if (typeof body?.armed === 'boolean') patch.armed = body.armed
             if (typeof body?.keepAwakeInWindow === 'boolean') patch.keepAwakeInWindow = body.keepAwakeInWindow
+            if (typeof body?.waitingForUserCountsAsIdle === 'boolean') {
+              patch.waitingForUserCountsAsIdle = body.waitingForUserCountsAsIdle
+            }
             if (body?.idleMinutes !== undefined) {
               const minutes = Number(body.idleMinutes)
               if (!Number.isFinite(minutes) || minutes < MIN_IDLE_MINUTES || minutes > MAX_IDLE_MINUTES) {

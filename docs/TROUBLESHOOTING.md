@@ -8,7 +8,7 @@
 
 1. **总开关与监控**：`/idle-shutdown status` 或状态文件里的 `armed`、`monitoring` 是否为 `true`？标题栏按钮是否点亮？
 2. **时间窗口**：状态文件 `inWindow` 是否为 `true`？`windowsStale` 是否为 `true`？失效的 `once` / `count` 定时需要重新选择重复方式或重新启用。
-3. **活跃对话**：`active`、`activeReasons` 是否非空？仍在运行的回合、步骤、后台任务、终端或排队输入都会阻止关机。
+3. **活跃对话**：`active`、`activeReasons` 是否非空？仍在运行的回合、步骤、后台任务、终端或排队输入都会阻止关机。若 `activeReasons` 含 `running-step:`，检查该会话是否正在等待 `ask_user_question`、`exit_plan_mode` 计划确认或权限审批；可开启 `waitingForUserCountsAsIdle` 将这类等待视作空闲。
 4. **空闲阈值与倒计时**：`idleSeconds` 是否达到 `idleMinutes × 60`？`pending` 是否进入 `countdown`？`lastBlocked` 是否记录了“被窗口挡住”？
 5. **系统是否已睡眠**：见下面的 [系统睡眠或 Modern Standby](#系统睡眠或-modern-standby)。机器睡着时插件无法触发。
 6. **是否被外部取消/拒绝**：看 `lastError`、`lastAbort`、日志尾部；关机命令被系统拒绝时会记录并保持 DSH 运行。
@@ -33,6 +33,20 @@
 ```
 
 命令自身不会计入对话活动，不会打断倒计时。
+
+## 等待用户回答/批准时一直不关机
+
+会话正在等待你回答问题、确认计划或批准工具时，Agent 驱动的步骤仍未结束，所以默认会被视为忙碌，空闲关机不会触发。这是保守行为，避免把真正等待用户决策的任务跳过。
+
+如果希望无人值守时也不等待这些回答，在 **设置 → 空闲关机** 打开 **“等待用户回答/批准时也视作空闲”**（配置键 `waitingForUserCountsAsIdle: true`）：
+
+- `ask_user_question` 与 `exit_plan_mode` 的未返回 `tool/call` 会被跟踪；
+- `approval/asked` 与 `approval/decided` 之间会视为等待审批；
+- 最后事件为 `assistant/message` 的等待回合也会在开关开启时直接视作空闲；
+- 空闲计时仍从最后一次会话活动开始；一旦用户回答/批准，新的会话事件会取消已经开始的倒计时；
+- 后台任务、终端活动和排队输入仍然会阻止关机，不会因这个开关被跳过。
+
+开关默认关闭。打开后如果仍然不关机，查看状态文件 `activeReasons` 是否包含 `job:`、`terminal:`、`pending-input:`，或该 Agent 的 `pendingUserWait` / `waitingForUser` 是否仍为 `true`；同时确认当前窗口（`inWindow`）和总开关（`armed`）。
 
 ## 安装与更新
 
