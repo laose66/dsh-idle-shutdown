@@ -314,6 +314,11 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
      */
     const streamListeners = new Set()
     let streamSnapshot = null
+    /** Make a snapshot current for every consumer and notify them immediately. */
+    const publishState = (next) => {
+      streamSnapshot = next
+      for (const listener of [...streamListeners]) listener(next)
+    }
     // Mirrors the Host's two revisions; a request holds until either moves.
     let streamRevisions = { config: -1, runtime: -1 }
     let streamRunning = false
@@ -344,9 +349,8 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
         const runtime = Number(nextRevision.runtime)
         streamNoRevision = !Number.isFinite(config) || !Number.isFinite(runtime)
         if (!streamNoRevision) streamRevisions = { config, runtime }
-        streamSnapshot = next
         streamFailures = 0
-        for (const listener of [...streamListeners]) listener(next)
+        publishState(next)
         return true
       } catch (error) {
         if (timedOut || error?.name === 'AbortError') return true
@@ -403,7 +407,12 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
       if (!response.ok || payload?.ok !== true) {
         throw new Error(payload?.error ?? `HTTP ${response.status}`)
       }
-      return payload.state
+      const state = payload.state
+      // Settings and the title-bar button are separate consumers of this shared
+      // store. Do not make the switch wait for the next long-poll round trip
+      // before it reflects a write this request just committed.
+      publishState(state)
+      return state
     }
 
     // -- shared timer helpers (title-bar picker and Settings page) -----------
@@ -1170,17 +1179,24 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
     // The page subscribes only while it is on screen; the shared stream keeps
     // running for the title-bar switch meanwhile.
     const loadedRef = React.useRef(false)
+    const applyAllRef = React.useRef(applyAll)
+    const applyStatusRef = React.useRef(applyStatus)
+    applyAllRef.current = applyAll
+    applyStatusRef.current = applyStatus
+    // Keep this subscription alive across window edits. `applyStatus` changes
+    // with windowsDirty; depending on it would re-subscribe and replay the
+    // cached snapshot, which can predate an armed toggle saved a moment ago.
     React.useEffect(() => {
       if (!onScreen) return undefined
       return subscribeState((next) => {
         if (!loadedRef.current) {
           loadedRef.current = true
-          applyAll(next)
+          applyAllRef.current(next)
           return
         }
-        applyStatus(next)
+        applyStatusRef.current(next)
       })
-    }, [applyAll, applyStatus, onScreen])
+    }, [onScreen])
 
     const reload = () => {
       setError(null)
