@@ -61,8 +61,14 @@ export const MAX_WARNING_SECONDS = 1800
  */
 export const DEFAULT_WINDOWS = [{ start: '23:00', end: '07:00', repeat: 'daily', persistent: true }]
 
-/** How a window repeats. */
-export const REPEATS = ['daily', 'today', 'count']
+/**
+ * How a window repeats.
+ *
+ * `once` is an alarm-like one-shot: it is anchored to exactly one occurrence
+ * (the next/current one when armed) and never repeats by itself. `today` is a
+ * legacy spelling of `once` and is still accepted when reading old configs.
+ */
+export const REPEATS = ['daily', 'once', 'count']
 
 /** Operating systems the power action is adapted to. */
 export const PLATFORMS = ['win32', 'darwin', 'linux']
@@ -70,11 +76,12 @@ export const PLATFORMS = ['win32', 'darwin', 'linux']
 /**
  * How long a window may be re-activated for, from the Settings page.
  *
- * A persistent window stays in the list after it fires, but a `today` one is
- * stamped to yesterday, a counted one can run out and a skipped one stays inert
- * until its range closes. Re-activation is what keeps "persistent" meaningful.
+ * A persistent window stays in the list after it fires, but a `once` one is
+ * anchored to a past occurrence, a counted one can run out and a skipped one
+ * stays inert until its range closes. Re-activation is what keeps "persistent"
+ * meaningful.
  */
-export const REACTIVATIONS = ['today', 'count', 'daily']
+export const REACTIVATIONS = ['once', 'count', 'daily']
 
 /** Lifecycle of the row's re-activation quota: the smallest accepted count. */
 export const MIN_REACTIVATION_COUNT = 1
@@ -105,6 +112,31 @@ export const KEEP_AWAKE_WRAPPER = 'dsh-idle-shutdown-keep-awake.cmd'
 /** Written by the guard once the power request is actually held. */
 export const KEEP_AWAKE_MARKER = 'dsh-idle-shutdown-keep-awake.ready'
 
+/** Files of the long-lived guard that holds the request across a whole window. */
+export const WINDOW_KEEP_AWAKE_SCRIPT = 'dsh-idle-shutdown-window-keep-awake.ps1'
+export const WINDOW_KEEP_AWAKE_WRAPPER = 'dsh-idle-shutdown-window-keep-awake.cmd'
+export const WINDOW_KEEP_AWAKE_MARKER = 'dsh-idle-shutdown-window-keep-awake.ready'
+export const WINDOW_KEEP_AWAKE_STOP = 'dsh-idle-shutdown-window-keep-awake.stop'
+
+/** Every helper file owned by this plugin, for startup cleanup and uninstall. */
+export const WAKE_GUARD_FILES = [
+  KEEP_AWAKE_SCRIPT,
+  KEEP_AWAKE_WRAPPER,
+  KEEP_AWAKE_MARKER,
+  WINDOW_KEEP_AWAKE_SCRIPT,
+  WINDOW_KEEP_AWAKE_WRAPPER,
+  WINDOW_KEEP_AWAKE_MARKER,
+  WINDOW_KEEP_AWAKE_STOP,
+]
+
+/**
+ * All-day mode has no natural window end. Hold the request in long leases and
+ * renew well before the lease expires, so no idle-sleep gap appears between
+ * renewals.
+ */
+export const ALL_DAY_KEEP_AWAKE_HOLD_MS = 6 * 60 * 60_000
+export const ALL_DAY_KEEP_AWAKE_RENEW_MS = 60 * 60_000
+
 /**
  * How long before the hand-over the wake guard is started.
  *
@@ -133,7 +165,7 @@ export const KEEP_AWAKE_MARGIN_SECONDS = 20
  */
 export function keepAwakeScript() {
   return [
-    "param([int]$Seconds = 20, [string]$Marker = '')",
+    "param([int]$Seconds = 20, [string]$Marker = '', [string]$StopFile = '', [int]$HostPid = 0)",
     "Add-Type -Namespace DshPower -Name Native -MemberDefinition @'",
     '[DllImport("kernel32.dll", SetLastError = false)]',
     'public static extern uint SetThreadExecutionState(int esFlags);',
@@ -145,14 +177,25 @@ export function keepAwakeScript() {
     'if ([DshPower.Native]::SetThreadExecutionState(([int]::MinValue) -bor 1) -eq 0) { exit 1 }',
     "if ($Marker -ne '') { Set-Content -LiteralPath $Marker -Value $PID -Encoding ascii -ErrorAction SilentlyContinue }",
     '$deadline = $started.AddSeconds([Math]::Max(1, $Seconds))',
+    "$longLived = ($StopFile -ne '') -or ($HostPid -gt 0)",
+    '$pollMs = 500',
+    'if ($longLived) { $pollMs = 1000 }',
     'try {',
     '  while ((Get-Date) -lt $deadline) {',
-    '    Start-Sleep -Milliseconds 500',
-    '    # 1075 = "the user aborted a shutdown". One that appears after we armed',
-    '    # means the deadline this guard was protecting is gone: drop the request',
-    '    # now instead of holding the machine awake for nothing.',
-    "    $abort = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1075; StartTime = $started } -MaxEvents 1 -ErrorAction SilentlyContinue",
-    '    if ($null -ne $abort) { break }',
+    '    Start-Sleep -Milliseconds $pollMs',
+    // The window-level guard is long-lived: it ends when its window closes (the
+    // Host writes StopFile) or when the Host process it guards disappears. The
+    // short countdown guard passes neither, so it stays one-shot.
+    "    if ($StopFile -ne '' -and (Test-Path -LiteralPath $StopFile)) { break }",
+    "    if ($HostPid -gt 0 -and $null -eq (Get-Process -Id $HostPid -ErrorAction SilentlyContinue)) { break }",
+    '    if (-not $longLived) {',
+    '      # 1075 = "the user aborted a shutdown". One that appears after we armed',
+    '      # means the deadline this guard was protecting is gone: drop the request',
+    '      # now instead of holding the machine awake for nothing. A long-lived',
+    '      # window guard skips this expensive query; its stop file/HostPid matter.',
+    "      $abort = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1075; StartTime = $started } -MaxEvents 1 -ErrorAction SilentlyContinue",
+    '      if ($null -ne $abort) { break }',
+    '    }',
     '  }',
     '} finally {',
     '  [void][DshPower.Native]::SetThreadExecutionState([int]::MinValue)',
@@ -187,6 +230,14 @@ export function keepAwakePlan(platform, seconds, locations = {}) {
   }
   const directory = locations.directory ?? ''
   const marker = locations.marker ?? ''
+  const stopArgs =
+    typeof locations.stopFile === 'string' && locations.stopFile !== ''
+      ? ['-StopFile', locations.stopFile]
+      : []
+  const pidArgs =
+    Number.isFinite(Number(locations.hostPid)) && Number(locations.hostPid) > 0
+      ? ['-HostPid', String(Math.floor(Number(locations.hostPid)))]
+      : []
   return {
     mode: 'windows',
     program: 'powershell.exe',
@@ -201,6 +252,8 @@ export function keepAwakePlan(platform, seconds, locations = {}) {
       String(hold),
       '-Marker',
       marker,
+      ...stopArgs,
+      ...pidArgs,
     ],
     wrapper: locations.wrapper ?? KEEP_AWAKE_WRAPPER,
     directory,
@@ -277,9 +330,10 @@ export function powerActionPlan(options = {}) {
 /**
  * Is this persistent window alive but unable to fire?
  *
- * A persistent row stays in the list after it fires, but a `today` row is left
- * stamped to the day it fired, a counted one can run out and a skipped one is
- * inert until its range closes. Such a row is what "re-activate" applies to.
+ * A persistent row stays in the list after it fires, but a `once` row is left
+ * anchored to the occurrence it already used, a counted one can run out and a
+ * skipped one is inert until its range closes. Such a row is what "re-activate"
+ * applies to.
  *
  * @param window - a normalized window.
  * @param now - the moment to judge.
@@ -289,7 +343,11 @@ export function windowStale(window, now = new Date()) {
   if (window?.persistent !== true) return false
   const skipped = typeof window.skipUntil === 'string' && Date.parse(window.skipUntil) > now.getTime()
   if (skipped) return true
-  if (window.repeat === 'today') return window.used === true || window.date !== localDateKey(now)
+  if (window.repeat === 'once') {
+    if (window.used === true) return true
+    const interval = occurrenceInterval(window, window.date)
+    return interval === null || now.getTime() >= interval.end.getTime()
+  }
   if (window.repeat === 'count') return (window.remaining ?? 0) <= 0
   return false
 }
@@ -298,27 +356,31 @@ export function windowStale(window, now = new Date()) {
  * Re-activate a persistent window that has gone inert.
  *
  * @param window - the stored window.
- * @param mode - one of REACTIVATIONS.
- * @param options - `remaining` for `count`, and the moment to stamp `today` with.
+ * @param mode - one of REACTIVATIONS (`today` is accepted as a legacy alias of
+ *   `once`).
+ * @param options - `remaining` for `count`, and the moment to anchor a `once`
+ *   window from.
  * @returns the window to store; a re-activated row is always persistent.
  */
 export function reactivateWindow(window, mode, options = {}) {
   const now = options.now instanceof Date ? options.now : new Date()
+  const requested = mode === 'today' ? 'once' : mode
   const next = {
     start: window.start,
     end: window.end,
     repeat: window.repeat,
     persistent: true,
+    enabled: true,
   }
-  if (mode === 'daily') {
+  if (requested === 'daily') {
     next.repeat = 'daily'
-  } else if (mode === 'count') {
+  } else if (requested === 'count') {
     next.repeat = 'count'
     const remaining = Number(options.remaining)
     next.remaining = Number.isFinite(remaining) ? Math.max(MIN_REACTIVATION_COUNT, Math.floor(remaining)) : 1
   } else {
-    next.repeat = 'today'
-    next.date = localDateKey(now)
+    next.repeat = 'once'
+    next.date = nextOccurrenceDate(window, now)
     next.used = false
   }
   return next
@@ -343,12 +405,96 @@ export function localDateKey(date) {
 }
 
 /**
+ * Parse a local `YYYY-MM-DD` key, rejecting rollover dates such as 2026-02-31.
+ *
+ * @returns a Date at local midnight, or `null` when the key is invalid.
+ */
+export function parseLocalDateKey(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value ?? ''))
+  if (match === null) return null
+  const year = Number(match[1])
+  const month = Number(match[2]) - 1
+  const day = Number(match[3])
+  const date = new Date(year, month, day)
+  if (date.getFullYear() !== year || date.getMonth() !== month || date.getDate() !== day) return null
+  return date
+}
+
+/** The start/end minutes of a stored or normalized window. */
+function windowMinutes(window) {
+  const start = Number.isFinite(window?.startMinutes) ? window.startMinutes : parseTimeOfDay(window?.start)
+  const end = Number.isFinite(window?.endMinutes) ? window.endMinutes : parseTimeOfDay(window?.end)
+  return { start, end }
+}
+
+/**
+ * The start instant of the occurrence whose *start date* is `dateKey`.
+ *
+ * For a cross-midnight window (23:00–07:00) the occurrence stamped 2026-12-14
+ * starts on 2026-12-14 23:00 and ends on 2026-12-15 07:00. This is the unit
+ * "仅一次" is anchored to, rather than the calendar day the user clicked.
+ */
+export function occurrenceStartInstant(window, dateKey) {
+  const { start } = windowMinutes(window)
+  const date = parseLocalDateKey(dateKey)
+  if (start === null || date === null) return null
+  date.setHours(Math.floor(start / 60), start % 60, 0, 0)
+  return date
+}
+
+/** The end instant of the occurrence whose start date is `dateKey`. */
+export function occurrenceEndInstant(window, dateKey) {
+  const { start, end } = windowMinutes(window)
+  const date = parseLocalDateKey(dateKey)
+  if (start === null || end === null || date === null) return null
+  const startAt = new Date(date.getTime())
+  startAt.setHours(Math.floor(start / 60), start % 60, 0, 0)
+  date.setHours(Math.floor(end / 60), end % 60, 0, 0)
+  // A range whose end is not after its start crosses midnight (and start === end
+  // is the documented all-day spelling).
+  if (date.getTime() <= startAt.getTime()) date.setDate(date.getDate() + 1)
+  return date
+}
+
+/** Both ends of the occurrence whose start date is `dateKey`. */
+export function occurrenceInterval(window, dateKey) {
+  const start = occurrenceStartInstant(window, dateKey)
+  const end = occurrenceEndInstant(window, dateKey)
+  if (start === null || end === null) return null
+  return { start, end }
+}
+
+/**
+ * Start date of the one-shot occurrence that is current or next.
+ *
+ * "仅一次" behaves like an alarm: arming it inside a running occurrence (for a
+ * cross-midnight window that started yesterday) targets that running occurrence;
+ * arming it outside one targets the next occurrence. The returned key is used as
+ * the window's `date` field.
+ *
+ * @param window - the window (normalized or raw, with `start`/`end`).
+ * @param now - the moment of arming.
+ * @returns local `YYYY-MM-DD` of the occurrence's start day.
+ */
+export function nextOccurrenceDate(window, now = new Date()) {
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  for (const offset of [-1, 0, 1]) {
+    const day = new Date(base.getTime())
+    day.setDate(day.getDate() + offset)
+    const key = localDateKey(day)
+    const end = occurrenceEndInstant(window, key)
+    if (end !== null && end.getTime() > now.getTime()) return key
+  }
+  return localDateKey(base)
+}
+
+/**
  * Normalize configured windows into the full model.
  *
  * A window carries three independent axes:
  * - its daily time range (`start`–`end`, an end before the start crosses midnight);
- * - how often it may fire (`repeat`: `daily`, `today` = only on its stamped
- *   date, `count` = at most `remaining` times);
+ * - how often it may fire (`repeat`: `daily`, `once` = one upcoming/current
+ *   occurrence anchored by `date`, `count` = at most `remaining` times);
  * - whether it survives firing (`persistent`): a temporary window is removed
  *   once it fires, a persistent one stays in the list and only becomes inert.
  *
@@ -356,7 +502,7 @@ export function localDateKey(date) {
  * round-trip through the Settings page unchanged.
  *
  * @param raw - the config's `windows` value.
- * @param now - the moment used to stamp a new `today` window.
+ * @param now - the moment used to anchor a new `once` window.
  * @returns normalized windows; an empty list means "all day".
  */
 export function normalizeWindows(raw, now = new Date()) {
@@ -366,7 +512,11 @@ export function normalizeWindows(raw, now = new Date()) {
     const start = parseTimeOfDay(entry?.start)
     const end = parseTimeOfDay(entry?.end)
     if (start === null || end === null) continue
-    const repeat = REPEATS.includes(entry?.repeat) ? entry.repeat : 'daily'
+    // `today` was the old name of a one-shot window; keep reading it so an
+    // existing profile does not silently fall back to a daily window.
+    const repeat = entry?.repeat === 'today'
+      ? 'once'
+      : REPEATS.includes(entry?.repeat) ? entry.repeat : 'daily'
     // "Every day" is inherently persistent: a daily window must keep firing on
     // later days, so a temporary flag has no meaning there and is forced on.
     const persistent =
@@ -376,6 +526,9 @@ export function normalizeWindows(raw, now = new Date()) {
       end: String(entry.end).trim(),
       repeat,
       persistent,
+      // Per-timer master switch used by the title-bar picker. It is independent
+      // of the global `armed` switch and of the date/quota lifecycle.
+      enabled: entry?.enabled !== false,
       startMinutes: start,
       endMinutes: end,
     }
@@ -383,8 +536,12 @@ export function normalizeWindows(raw, now = new Date()) {
       const remaining = Number(entry?.remaining)
       window.remaining = Number.isFinite(remaining) ? Math.max(0, Math.floor(remaining)) : 1
     }
-    if (repeat === 'today') {
-      window.date = typeof entry?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entry.date) ? entry.date : localDateKey(now)
+    if (repeat === 'once') {
+      // Anchor a new one-shot window to the current or next occurrence; an
+      // existing date is kept (even if it is in the past, where it is stale and
+      // can be re-activated).
+      const storedDate = parseLocalDateKey(entry?.date) === null ? null : entry.date
+      window.date = storedDate ?? nextOccurrenceDate(window, now)
       window.used = entry?.used === true
     }
     if (typeof entry?.skipUntil === 'string' && !Number.isNaN(Date.parse(entry.skipUntil))) {
@@ -406,7 +563,7 @@ export function normalizeWindows(raw, now = new Date()) {
  * The lifecycle starts at the first occurrence whose end is still ahead of
  * `now` (today's when its range has not closed yet, otherwise tomorrow's) and
  * spans the number of occurrences the window may still fire: `remaining` for a
- * counted window, one for `today` and for a one-shot daily window.
+ * counted window, one for `once` and for a one-shot daily window.
  *
  * Example: 09:00–10:00 with two uses, configured at 12:00, lives from tomorrow
  * 09:00 until the day after tomorrow 10:00, then disappears by itself.
@@ -415,8 +572,11 @@ export function normalizeWindows(raw, now = new Date()) {
  */
 export function computeExpiresAt(window, now = new Date()) {
   if (window.persistent === true) return null
-  if (window.repeat === 'today' && (window.date !== localDateKey(now) || window.used === true)) {
-    return now.toISOString()
+  if (window.repeat === 'once') {
+    if (window.used === true) return now.toISOString()
+    const interval = occurrenceInterval(window, window.date)
+    if (interval === null || interval.end.getTime() <= now.getTime()) return now.toISOString()
+    return interval.end.toISOString()
   }
   const remaining = window.repeat === 'count' ? Math.max(0, window.remaining ?? 0) : 1
   if (remaining <= 0) return now.toISOString()
@@ -441,12 +601,71 @@ function windowInside(window, date) {
  * day/occurrence, and was not skipped by the user.
  */
 function windowEligible(window, date) {
+  if (window.enabled === false) return false
   if (typeof window.skipUntil === 'string' && Date.parse(window.skipUntil) > date.getTime()) return false
   if (typeof window.expiresAt === 'string' && Date.parse(window.expiresAt) <= date.getTime()) return false
+  if (window.repeat === 'once') {
+    if (window.used === true) return false
+    const interval = occurrenceInterval(window, window.date)
+    if (interval === null) return false
+    return date.getTime() >= interval.start.getTime() && date.getTime() < interval.end.getTime()
+  }
   if (!windowInside(window, date)) return false
-  if (window.repeat === 'today') return window.date === localDateKey(date) && window.used !== true
   if (window.repeat === 'count') return (window.remaining ?? 0) > 0
   return true
+}
+
+/**
+ * When may this window next open?
+ *
+ * Used only when the window is not eligible at `now` (otherwise activeWindow()
+ * has already answered the question). `null` means it has no future occurrence.
+ *
+ * @param window - a normalized window.
+ * @param now - the moment to look from.
+ * @returns the next opening instant, or `null`.
+ */
+function nextOpenInstant(window, now = new Date()) {
+  if (window.enabled === false) return null
+  const nowMs = now.getTime()
+  const skipUntil = typeof window.skipUntil === 'string' ? Date.parse(window.skipUntil) : Number.NaN
+  const expiresAt = typeof window.expiresAt === 'string' ? Date.parse(window.expiresAt) : Number.NaN
+  if (Number.isFinite(expiresAt) && expiresAt <= nowMs) return null
+  if (window.repeat === 'once') {
+    if (window.used === true) return null
+    const interval = occurrenceInterval(window, window.date)
+    if (interval === null || nowMs >= interval.end.getTime()) return null
+    let candidate = Math.max(nowMs, interval.start.getTime())
+    if (Number.isFinite(skipUntil) && skipUntil > candidate) candidate = skipUntil
+    if (candidate >= interval.end.getTime()) return null
+    if (Number.isFinite(expiresAt) && candidate >= expiresAt) return null
+    return new Date(candidate)
+  }
+  if (window.repeat === 'count' && (window.remaining ?? 0) <= 0) return null
+  const { start, end } = windowMinutes(window)
+  if (start === null || end === null) return null
+  // A skip that ends before the current occurrence closes leaves the ready
+  // window open again at the skip's end, even though the occurrence itself
+  // started earlier. (skipCurrentWindow normally sets the skip to the end, but
+  // a config may carry another value.)
+  if (windowInside(window, now) && Number.isFinite(skipUntil) && skipUntil > nowMs) {
+    const endsAt = windowEndInstant(window, now).getTime()
+    if (skipUntil < endsAt) return new Date(skipUntil)
+  }
+  if (start === end) {
+    // The documented all-day range has no meaningful daily opening boundary;
+    // it is open now unless a skip moved the next opening.
+    let candidate = nowMs
+    if (Number.isFinite(skipUntil) && skipUntil > candidate) candidate = skipUntil
+    if (Number.isFinite(expiresAt) && candidate >= expiresAt) return null
+    return new Date(candidate)
+  }
+  const startAt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Math.floor(start / 60), start % 60, 0, 0)
+  if (startAt.getTime() <= nowMs) startAt.setDate(startAt.getDate() + 1)
+  let candidate = startAt.getTime()
+  if (Number.isFinite(skipUntil) && skipUntil > candidate) candidate = skipUntil
+  if (Number.isFinite(expiresAt) && candidate >= expiresAt) return null
+  return new Date(candidate)
 }
 
 /**
@@ -478,17 +697,16 @@ export function windowStateAt(date, windows) {
   if (list.length === 0) return { inWindow: true, active: null, opensInMinutes: null }
   const active = activeWindow(list, date)
   if (active !== null) return { inWindow: true, active, opensInMinutes: null }
-  const minutes = date.getHours() * 60 + date.getMinutes()
-  let opensInMinutes = Number.POSITIVE_INFINITY
+  let next = Number.POSITIVE_INFINITY
   for (const window of list) {
-    if (window.repeat === 'today' && window.date !== localDateKey(date)) continue
-    if (window.repeat === 'count' && (window.remaining ?? 0) <= 0) continue
-    if (typeof window.skipUntil === 'string' && Date.parse(window.skipUntil) > date.getTime()) continue
-    if (typeof window.expiresAt === 'string' && Date.parse(window.expiresAt) <= date.getTime()) continue
-    const wait = window.startMinutes - minutes
-    opensInMinutes = Math.min(opensInMinutes, wait < 0 ? wait + 24 * 60 : wait)
+    const at = nextOpenInstant(window, date)
+    if (at !== null && at.getTime() < next) next = at.getTime()
   }
-  return { inWindow: false, active: null, opensInMinutes: Number.isFinite(opensInMinutes) ? opensInMinutes : null }
+  return {
+    inWindow: false,
+    active: null,
+    opensInMinutes: Number.isFinite(next) ? Math.max(0, Math.ceil((next - date.getTime()) / 60_000)) : null,
+  }
 }
 
 /**
@@ -498,6 +716,10 @@ export function windowStateAt(date, windows) {
  * same window cannot fire again a minute later.
  */
 export function windowEndInstant(window, date) {
+  if (window.repeat === 'once') {
+    const interval = occurrenceInterval(window, window.date)
+    if (interval !== null) return interval.end
+  }
   const end = new Date(date.getTime())
   end.setSeconds(0, 0)
   end.setHours(Math.floor(window.endMinutes / 60), window.endMinutes % 60, 0, 0)
@@ -509,8 +731,8 @@ export function windowEndInstant(window, date) {
  * Apply one firing of a window.
  *
  * A temporary window is removed. A persistent window stays in the list: a
- * counted window loses one remaining use, a `today` window is marked used, and
- * a daily window is unchanged.
+ * counted window loses one remaining use, a `once` window is marked used, and a
+ * daily window is unchanged.
  *
  * @returns the window to store (or `null` when it must be removed).
  */
@@ -519,7 +741,7 @@ export function consumeWindow(window, date) {
   const next = { ...window }
   delete next.skipUntil
   if (window.repeat === 'count') next.remaining = Math.max(0, (window.remaining ?? 0) - 1)
-  if (window.repeat === 'today') next.used = true
+  if (window.repeat === 'once') next.used = true
   return next
 }
 
@@ -532,12 +754,14 @@ export function serializeWindow(window) {
     persistent: window.persistent === true,
   }
   if (window.repeat === 'count') out.remaining = window.remaining ?? 0
-  if (window.repeat === 'today') {
+  if (window.repeat === 'once') {
     out.date = window.date
     out.used = window.used === true
   }
   if (typeof window.skipUntil === 'string') out.skipUntil = window.skipUntil
   if (typeof window.expiresAt === 'string') out.expiresAt = window.expiresAt
+  // `enabled: true` is the default, so only a disabled row needs to carry it.
+  if (window.enabled === false) out.enabled = false
   return out
 }
 
@@ -566,6 +790,19 @@ export function isConversationEvent(type) {
   if (typeof type !== 'string' || type.length === 0) return true
   if (IGNORED_EVENT_TYPES.has(type)) return false
   return !IGNORED_EVENT_PREFIXES.some((prefix) => type.startsWith(prefix))
+}
+
+/**
+ * Tool calls that block on a human answer or plan review rather than doing work.
+ *
+ * `ask_user_question` asks one or more questions; `exit_plan_mode` waits for a
+ * plan review. Pending approvals are tracked separately from `approval/asked`.
+ *
+ * @param name - tool call name from a `tool/call` Session event.
+ * @returns whether the call is waiting for the user.
+ */
+export function isWaitingForUserTool(name) {
+  return name === 'ask_user_question' || name === 'exit_plan_mode'
 }
 
 /**
@@ -658,6 +895,15 @@ export function agentGraceMs(facts) {
 
 export function classifyAgent(facts) {
   if (!facts.openTurn) return null
+  // The opt-in waiting mode intentionally overrides the running-step state: an
+  // open ask_user_question / exit_plan_mode call, a pending approval, or an
+  // assistant-message wait is a request for the human, not active work.
+  if (
+    facts.waitingForUserCountsAsIdle === true &&
+    (facts.pendingUserWait === true || facts.waitingForUser === true)
+  ) {
+    return null
+  }
   // A step that is still open while the driver reports running is a model
   // request or tool call in flight; that is busy by state, not by a timer.
   if (facts.openStep && facts.running) return 'running-step'
@@ -692,6 +938,12 @@ export function resolveConfig(raw) {
     warningSeconds: Math.min(MAX_WARNING_SECONDS, Math.max(0, Math.floor(number(source.warningSeconds, 60)))),
     tickSeconds: Math.max(2, Math.floor(number(source.tickSeconds, 15))),
     waitingGraceMinutes: Math.max(0, number(source.waitingGraceMinutes, 10)),
+    // Optional: treat a session that is waiting for a human answer, plan review
+    // or approval as idle. Off by default to keep the conservative behavior.
+    waitingForUserCountsAsIdle: boolean(source.waitingForUserCountsAsIdle, false),
+    // Optional one-shot override: ignore all time windows and act as all-day
+    // until the first committed shutdown; the flag clears itself at that point.
+    ignoreWindows: boolean(source.ignoreWindows, false),
     // DSH is closed by the shutdown itself, so there is no close-first knob and\r
     // no second action to choose.\r
     action: 'shutdown',
@@ -704,6 +956,9 @@ export function resolveConfig(raw) {
     logMaxFiles: Math.max(0, Math.min(10, Math.floor(number(source.logMaxFiles, 3)))),
     tempMaxAgeMinutes: Math.max(5, Math.floor(number(source.tempMaxAgeMinutes, 60))),
     dryRun: boolean(source.dryRun, false),
+    // Keep the machine out of idle sleep while an eligible window is open, so a
+    // laptop's own sleep timeout cannot beat the idle-shutdown trigger.
+    keepAwakeInWindow: boolean(source.keepAwakeInWindow, true),
     stateFile: string(source.stateFile, '').trim(),
   }
 }
@@ -735,8 +990,12 @@ export const Config = Schema?.object({
     Schema.object({
       start: Schema.string().default('23:00'),
       end: Schema.string().default('07:00'),
-      repeat: Schema.union(REPEATS).default('daily'),
+      // `today` is kept only so an old profile still validates; normalizeWindows
+      // turns it into the one-shot `once`.
+      repeat: Schema.union([...REPEATS, 'today']).default('daily'),
       persistent: Schema.boolean().default(true),
+      // Per-timer switch selected by the title-bar picker.
+      enabled: Schema.boolean().default(true),
       remaining: Schema.number().default(1),
       date: Schema.string().default(''),
       used: Schema.boolean().default(false),
@@ -748,8 +1007,14 @@ export const Config = Schema?.object({
     .volatile(),
   idleMinutes: Schema.number().min(MIN_IDLE_MINUTES).max(MAX_IDLE_MINUTES).default(30).volatile(),
   warningSeconds: Schema.number().step(1).min(0).max(MAX_WARNING_SECONDS).default(60).volatile(),
+  /** Hold ES_SYSTEM_REQUIRED while an eligible window is open. */
+  keepAwakeInWindow: Schema.boolean().default(true).volatile(),
   tickSeconds: Schema.number().step(1).min(2).default(15),
   waitingGraceMinutes: Schema.number().min(0).default(10),
+  /** Treat a session waiting for a user answer, plan review or approval as idle. */
+  waitingForUserCountsAsIdle: Schema.boolean().default(false).volatile(),
+  /** One-shot override: ignore the configured windows until the first trigger. */
+  ignoreWindows: Schema.boolean().default(false).volatile(),
   action: Schema.union(ACTIONS).default('shutdown'),
   closeLeadSeconds: Schema.number().step(1).min(MIN_OS_GRACE_SECONDS).max(MAX_OS_GRACE_SECONDS).default(DEFAULT_OS_GRACE_SECONDS),
   logMaxKB: Schema.number().step(1).min(0).default(256),
@@ -795,7 +1060,15 @@ export function apply(ctx, rawConfig) {
 
   const currentArmed = () => live('armed', config.armed) === true
   const currentWindows = () => normalizeWindows(live('windows', config.windows))
-  const currentGate = (time) => windowStateAt(new Date(time), currentWindows())
+  /** One-shot override that ignores the configured windows until the first trigger. */
+  const currentIgnoreWindows = () => live('ignoreWindows', config.ignoreWindows) === true
+  const currentGate = (time) =>
+    windowStateAt(new Date(time), currentIgnoreWindows() ? [] : currentWindows())
+  /** Hold an OS power request while an eligible window is open. */
+  const currentKeepAwakeInWindow = () => live('keepAwakeInWindow', config.keepAwakeInWindow) === true
+  /** Whether explicit user-question/approval waits should count as idle. */
+  const currentWaitingForUserCountsAsIdle = () =>
+    live('waitingForUserCountsAsIdle', config.waitingForUserCountsAsIdle) === true
   /** Idle wait, live: the Settings page can change it without a restart. */
   const currentIdleMinutes = () =>
     Math.min(
@@ -827,6 +1100,8 @@ export function apply(ctx, rawConfig) {
 
   let disposed = false
   let pending = null
+  let lastBlockedKey = null
+  let gateInitialized = false
 
   const state = {
     startedAt: Date.now(),
@@ -839,6 +1114,8 @@ export function apply(ctx, rawConfig) {
     windows: config.windows,
     inWindow: true,
     opensInMinutes: null,
+    windowsStale: false,
+    lastBlocked: null,
     triggerCount: 0,
     lastTrigger: null,
     lastCancel: null,
@@ -847,6 +1124,7 @@ export function apply(ctx, rawConfig) {
     lastReactivate: null,
     lastAbort: null,
     lastExpire: null,
+    keepAwake: null,
     lastError: null,
     lastAction: null,
     commandRegistered: null,
@@ -870,7 +1148,7 @@ export function apply(ctx, rawConfig) {
    * keeps a dead guard from looking like a live one.
    */
   const forgetWakeGuard = () => {
-    for (const name of [KEEP_AWAKE_SCRIPT, KEEP_AWAKE_WRAPPER, KEEP_AWAKE_MARKER]) {
+    for (const name of WAKE_GUARD_FILES) {
       try {
         unlinkSync(join(ownedDir(), name))
       } catch {
@@ -961,11 +1239,29 @@ export function apply(ctx, rawConfig) {
         if (id === undefined) return
         const key = String(id)
         const type = event?.type
-        if (type === 'turn/start') turnOpen.set(key, true)
-        else if (type === 'turn/end') turnOpen.set(key, false)
-        else if (type === 'step/start') stepOpen.set(key, true)
+        if (type === 'turn/start') {
+          turnOpen.set(key, true)
+          clearPendingUserWait(key)
+        } else if (type === 'turn/end') {
+          turnOpen.set(key, false)
+          clearPendingUserWait(key)
+        } else if (type === 'step/start') stepOpen.set(key, true)
         else if (type === 'step/end') stepOpen.set(key, false)
+
+        if (type === 'tool/call') {
+          if (isWaitingForUserTool(event?.data?.name)) {
+            rememberPending(pendingQuestionCalls, key, event?.data?.callId)
+          }
+        } else if (type === 'tool/result') {
+          forgetPending(pendingQuestionCalls, key, toolResultCallId(event))
+        } else if (type === 'approval/asked') {
+          rememberPending(pendingApprovals, key, event?.data?.id)
+        } else if (type === 'approval/decided') {
+          forgetPending(pendingApprovals, key, event?.data?.id)
+        }
+
         if (!isConversationEvent(type)) return
+        lastEventType.set(key, type)
         noteActivity(id)
       }),
       ctx.on('agent/created', (payload) => {
@@ -981,6 +1277,7 @@ export function apply(ctx, rawConfig) {
         lastEventType.delete(key)
         lastSeq.delete(key)
         lastTurnSeen.delete(key)
+        clearPendingUserWait(key)
         noteActivity()
       }),
       ctx.on('agent/status', (payload) => {
@@ -1016,7 +1313,50 @@ export function apply(ctx, rawConfig) {
   const lastTurnSeen = new Map()
   /** Last seen Session log offset per Agent; an unchanged offset cannot change turn state. */
   const lastSeq = new Map()
+  /**
+   * Agent id -> open `ask_user_question` / `exit_plan_mode` call ids, and
+   * Agent id -> pending `approval/asked` ids. These are the states that look
+   * like an executing step to the driver but are really waiting for a human.
+   */
+  const pendingQuestionCalls = new Map()
+  const pendingApprovals = new Map()
   let jobEventsLive = false
+  let lastWaitingOption = false
+
+  const rememberPending = (store, id, key) => {
+    if (key === undefined || key === null) return
+    let set = store.get(id)
+    if (set === undefined) store.set(id, (set = new Set()))
+    set.add(String(key))
+  }
+
+  const forgetPending = (store, id, key) => {
+    if (key === undefined || key === null) return
+    const set = store.get(id)
+    if (set === undefined) return
+    set.delete(String(key))
+    if (set.size === 0) store.delete(id)
+  }
+
+  const clearPendingUserWait = (id) => {
+    pendingQuestionCalls.delete(id)
+    pendingApprovals.delete(id)
+  }
+
+  /** Is this Agent currently blocked on a user answer, plan review or approval? */
+  const hasPendingUserWait = (id) =>
+    (pendingQuestionCalls.get(id)?.size ?? 0) > 0 || (pendingApprovals.get(id)?.size ?? 0) > 0
+
+  /** The callId carried by a tool/result, across current/older message shapes. */
+  const toolResultCallId = (event) => {
+    const data = event?.data
+    return (
+      data?.message?.source?.callId ??
+      data?.message?.toolCallId ??
+      data?.callId ??
+      data?.toolCallId
+    )
+  }
 
   /** Subscribe to job lifecycle events; falls back to querying when absent. */
   const subscribeJobEvents = () => {
@@ -1069,6 +1409,57 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * Rebuild pending user waits for one Agent from its current open turn.
+   *
+   * Live Session events keep these sets current. This replay is the fallback
+   * for enabling the option while a question is already open, and for any
+   * missed event. Only events from the current open turn are read so an old
+   * question or approval cannot leak into a later turn.
+   */
+  const syncPendingUserWaitFromSession = (id, session, openTurnStartSeq) => {
+    if (typeof session?.snapshotEvents !== 'function') return false
+    const start = Number(openTurnStartSeq)
+    if (openTurnStartSeq === null || openTurnStartSeq === undefined || !Number.isFinite(start)) return false
+    let events
+    try {
+      events = session.snapshotEvents()
+    } catch {
+      return false
+    }
+    if (!Array.isArray(events)) return false
+
+    const calls = new Set()
+    const approvals = new Set()
+    let lastType
+    for (const event of events) {
+      const seq = Number(event?.seq)
+      if (Number.isFinite(seq) && seq < start) continue
+      const type = event?.type
+      if (isConversationEvent(type)) lastType = type
+      if (type === 'tool/call') {
+        if (isWaitingForUserTool(event?.data?.name) && event?.data?.callId !== undefined) {
+          calls.add(String(event.data.callId))
+        }
+      } else if (type === 'tool/result') {
+        const callId = toolResultCallId(event)
+        if (callId !== undefined && callId !== null) calls.delete(String(callId))
+      } else if (type === 'approval/asked') {
+        if (event?.data?.id !== undefined) approvals.add(String(event.data.id))
+      } else if (type === 'approval/decided') {
+        if (event?.data?.id !== undefined) approvals.delete(String(event.data.id))
+      }
+    }
+
+    if (calls.size > 0) pendingQuestionCalls.set(id, calls)
+    else pendingQuestionCalls.delete(id)
+    if (approvals.size > 0) pendingApprovals.set(id, approvals)
+    else pendingApprovals.delete(id)
+    if (lastType !== undefined) lastEventType.set(id, lastType)
+    else lastEventType.delete(id)
+    return true
+  }
+
+  /**
    * Authoritative refresh of turn/step/job state.
    *
    * Two cheap shortcuts keep this off the hot path:
@@ -1085,6 +1476,13 @@ export function apply(ctx, rawConfig) {
   const reconcileTree = (options = {}) => {
     const agentsService = service('agents')
     const sessionsService = service('sessions')
+    const waitingAsIdle = currentWaitingForUserCountsAsIdle()
+    // Switching the option on must not reuse the old "unchanged log" shortcut:
+    // a question may already be open and waiting in the current turn.
+    if (waitingAsIdle !== lastWaitingOption) {
+      lastWaitingOption = waitingAsIdle
+      lastSeq.clear()
+    }
     let agents = []
     try {
       agents = agentsService?.list?.() ?? []
@@ -1137,6 +1535,13 @@ export function apply(ctx, rawConfig) {
       turnOpen.set(id, turn?.openTurnStartSeq !== null && turn?.openTurnStartSeq !== undefined)
       stepOpen.set(id, turn?.lastStepBoundary?.kind === 'start')
       if (turn?.lastTurn !== undefined && turn?.lastTurn !== null) lastTurnSeen.set(id, turn.lastTurn)
+      if (waitingAsIdle) {
+        if (turnOpen.get(id)) {
+          syncPendingUserWaitFromSession(id, session, turn?.openTurnStartSeq)
+        } else {
+          clearPendingUserWait(id)
+        }
+      }
       if (Number.isFinite(seq)) lastSeq.set(id, seq)
       if (options.stopOnBusy !== false && entry.depth === 0 && trackedBusy(id)) {
         state.stats.reconcileExits += 1
@@ -1243,6 +1648,7 @@ export function apply(ctx, rawConfig) {
     const deep = options.deep !== false
     const time = Date.now()
     const force = options.force === true || options.reconcile === true
+    const waitingAsIdle = currentWaitingForUserCountsAsIdle()
     const reconcileNow = force || !eventsProveIdle(time)
     const reasons = []
     const rows = []
@@ -1257,7 +1663,10 @@ export function apply(ctx, rawConfig) {
       agents = []
     }
 
-    if (reconcileNow) reconcileTree({ stopOnBusy: !force })
+    // With the option on, a busy-looking open step may actually be a pending
+    // ask_user_question / plan review / approval: keep walking the tree so those
+    // interactions are identified before the early-exit shortcut can hide them.
+    if (reconcileNow) reconcileTree({ stopOnBusy: !force && !waitingAsIdle })
     else state.stats.fastPathSkips += 1
 
     const jobsByOwner = new Map()
@@ -1275,8 +1684,19 @@ export function apply(ctx, rawConfig) {
       const running = status === undefined ? openStep : status !== NOT_RUNNING
       const lastActivityAt = sessionActivity.get(id) ?? state.startedAt
       const waitingForUser = lastEventType.get(id) === 'assistant/message'
+      const pendingUserWait = hasPendingUserWait(id)
       const agentGrace = agentGraceMs({ openStep, running, waitingForUser, graceMs, shortGraceMs: SHORT_GRACE_MS })
-      const reason = classifyAgent({ now: time, graceMs: agentGrace, lastActivityAt, openTurn, openStep, running })
+      const reason = classifyAgent({
+        now: time,
+        graceMs: agentGrace,
+        lastActivityAt,
+        openTurn,
+        openStep,
+        running,
+        waitingForUser,
+        pendingUserWait,
+        waitingForUserCountsAsIdle: waitingAsIdle,
+      })
 
       const jobs = deep ? (jobsByOwner.get(id) ?? 0) : 0
       if (jobs > 0) reasons.push(`job:${id}`)
@@ -1310,6 +1730,8 @@ export function apply(ctx, rawConfig) {
         jobs,
         pendingInput,
         terminal,
+        waitingForUser: waitingForUser || pendingUserWait,
+        pendingUserWait,
         active: reason !== null || jobs > 0 || terminal || pendingInput > 0,
       })
     }
@@ -1539,7 +1961,7 @@ export function apply(ctx, rawConfig) {
     for (let generation = 1; generation <= config.logMaxFiles; generation += 1) {
       files.push(`${logFile()}.${generation}`)
     }
-    for (const name of [KEEP_AWAKE_SCRIPT, KEEP_AWAKE_WRAPPER, KEEP_AWAKE_MARKER]) {
+    for (const name of WAKE_GUARD_FILES) {
       files.push(join(ownedDir(), name))
     }
     return files
@@ -1562,7 +1984,7 @@ export function apply(ctx, rawConfig) {
     for (let generation = 1; generation <= config.logMaxFiles; generation += 1) {
       names.push(`${logName()}.${generation}`)
     }
-    names.push(KEEP_AWAKE_SCRIPT, KEEP_AWAKE_WRAPPER, KEEP_AWAKE_MARKER)
+    names.push(...WAKE_GUARD_FILES)
     const moved = []
     for (const name of names) {
       try {
@@ -1611,7 +2033,7 @@ export function apply(ctx, rawConfig) {
     const now = Date.now()
     const armed = currentArmed()
     const windows = currentWindows()
-    const gate = windowStateAt(new Date(now), windows)
+    const gate = currentGate(now)
     // Optimistic "recent activity" markers are only trusted while the grace
     // window lasts; the deep pass replaces the whole list on its next run.
     const liveReasons = state.busyReasons.filter((reason) => {
@@ -1641,6 +2063,9 @@ export function apply(ctx, rawConfig) {
         closeLeadSeconds: osGraceSeconds(),
         osOwnsCountdown: osOwnsCountdown(),
         waitingGraceMinutes: config.waitingGraceMinutes,
+        waitingForUserCountsAsIdle: currentWaitingForUserCountsAsIdle(),
+        ignoreWindows: currentIgnoreWindows(),
+        keepAwakeInWindow: currentKeepAwakeInWindow(),
         dryRun: config.dryRun,
       },
       armed,
@@ -1649,6 +2074,9 @@ export function apply(ctx, rawConfig) {
       windows: windows.map(serializeWindow),
       inWindow: gate.inWindow,
       opensInMinutes: gate.opensInMinutes,
+      // True only when there is no open window *and* no future opening: the
+      // switch can look "on" while nothing will ever fire.
+      windowsStale: windows.length > 0 && !gate.inWindow && gate.opensInMinutes === null,
       idleSeconds: Math.max(0, Math.round((now - state.lastActivityAt) / 1000)),
       lastActivityAt: iso(state.lastActivityAt),
       active: state.busyReasons.length > 0,
@@ -1695,6 +2123,8 @@ export function apply(ctx, rawConfig) {
       lastReactivate: state.lastReactivate ?? null,
       lastAbort: state.lastAbort ?? null,
       lastExpire: state.lastExpire,
+      lastBlocked: state.lastBlocked ?? null,
+      keepAwake: state.keepAwake ?? null,
       lastDebug: state.lastDebug ?? null,
       lastCleanup: state.lastCleanup ?? null,
       lastReminders: state.lastReminders ?? null,
@@ -1724,11 +2154,17 @@ export function apply(ctx, rawConfig) {
       payload.lastReactivate?.at,
       payload.lastAbort?.at,
       payload.lastExpire?.at,
+      payload.lastBlocked?.at,
       payload.lastAction?.at,
       payload.lastError,
       payload.config?.idleMinutes,
       payload.config?.warningSeconds,
+      payload.config?.keepAwakeInWindow,
+      payload.config?.waitingForUserCountsAsIdle,
+      payload.config?.ignoreWindows,
       payload.config?.dryRun,
+      payload.windowsStale,
+      JSON.stringify(payload.keepAwake ?? null),
       payload.lastDebug?.at,
       payload.route,
     ].join('#')
@@ -1807,23 +2243,38 @@ export function apply(ctx, rawConfig) {
    * hold duration, and the directory moves when `stateFile` is configured.
    *
    * @param holdSeconds - how long the request must be held.
+   * @param options - optional file names and the long-lived guard's stop signal.
    * @returns the paths and the wrapper's bare name.
    */
-  const writeKeepAwakeFiles = (holdSeconds) => {
+  const writeKeepAwakeFiles = (holdSeconds, options = {}) => {
     const dir = ownedDir()
     mkdirSync(dir, { recursive: true })
-    const script = join(dir, KEEP_AWAKE_SCRIPT)
-    const wrapper = join(dir, KEEP_AWAKE_WRAPPER)
-    const marker = join(dir, KEEP_AWAKE_MARKER)
+    const names = options.names ?? {
+      script: KEEP_AWAKE_SCRIPT,
+      wrapper: KEEP_AWAKE_WRAPPER,
+      marker: KEEP_AWAKE_MARKER,
+    }
+    const script = join(dir, names.script)
+    const wrapper = join(dir, names.wrapper)
+    const marker = join(dir, names.marker)
+    const stopFile = typeof options.stopFile === 'string' && options.stopFile !== '' ? options.stopFile : null
+    const hostPid =
+      Number.isFinite(Number(options.hostPid)) && Number(options.hostPid) > 0 ? Math.floor(Number(options.hostPid)) : 0
     writeFileSync(script, keepAwakeScript(), 'utf8')
     const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    // Paths go into a batch file: double percent signs so cmd.exe does not
+    // expand a literal %NAME% in a configured state directory.
+    const batchPath = (value) => String(value).replace(/%/g, '%%')
+    const suffix =
+      `-Seconds ${Math.max(1, Math.floor(holdSeconds))} -Marker "${batchPath(marker)}"` +
+      (stopFile === null ? '' : ` -StopFile "${batchPath(stopFile)}"`) +
+      (hostPid > 0 ? ` -HostPid ${hostPid}` : '')
     const lines = [
       '@echo off',
-      `"${powershell}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${script}" ` +
-        `-Seconds ${Math.max(1, Math.floor(holdSeconds))} -Marker "${marker}"`,
+      `"${batchPath(powershell)}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${batchPath(script)}" ${suffix}`,
     ]
     writeFileSync(wrapper, `${lines.join('\r\n')}\r\n`, 'utf8')
-    return { dir, script, wrapper, wrapperName: KEEP_AWAKE_WRAPPER, marker }
+    return { dir, script, wrapper, wrapperName: names.wrapper, marker, stopFile }
   }
 
   /** Wait until a file appears, or the timeout expires. */
@@ -1834,6 +2285,16 @@ export function apply(ctx, rawConfig) {
       await new Promise((resolve) => setTimeout(resolve, 50))
     }
     return existsSync(path)
+  }
+
+  /** Read the helper's PID out of its marker file. */
+  const readMarkerPid = (marker) => {
+    try {
+      const pid = Number(readFileSync(marker, 'utf8').trim())
+      return Number.isInteger(pid) && pid > 0 ? pid : null
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -1849,9 +2310,11 @@ export function apply(ctx, rawConfig) {
    * the fallback. macOS and Linux hold theirs in `caffeinate` / `systemd-inhibit`.
    *
    * @param seconds - how long the machine must stay awake.
+   * @param options - optional file names and a stop signal/liveness guard for
+   *   the long-lived window helper.
    * @returns how the request was made, or `null` when no guard could be armed.
    */
-  const holdSystemAwake = async (seconds) => {
+  const holdSystemAwake = async (seconds, options = {}) => {
     const hold = Math.max(MIN_OS_GRACE_SECONDS, Math.ceil(seconds))
     if (process.platform !== 'win32') {
       const plan = keepAwakePlan(process.platform, hold)
@@ -1865,17 +2328,26 @@ export function apply(ctx, rawConfig) {
         return null
       }
     }
-    const files = writeKeepAwakeFiles(hold)
+    const files = writeKeepAwakeFiles(hold, options)
     try {
       unlinkSync(files.marker)
     } catch {
       // No marker from an earlier hand-over is the normal case.
+    }
+    if (files.stopFile !== null) {
+      try {
+        unlinkSync(files.stopFile)
+      } catch {
+        // A stale stop signal would make the fresh helper exit at once.
+      }
     }
     const plan = keepAwakePlan('win32', hold, {
       directory: files.dir,
       script: files.script,
       wrapper: files.wrapperName,
       marker: files.marker,
+      stopFile: files.stopFile,
+      hostPid: options.hostPid,
     })
     let how = null
     const launcher = keepAwakeLauncher(files.wrapperName, files.dir)
@@ -1894,7 +2366,201 @@ export function apply(ctx, rawConfig) {
     }
     const confirmed = await waitForFile(files.marker, KEEP_AWAKE_LEAD_MS + 2_000)
     if (!confirmed) warn('the wake guard did not confirm its power request in time')
-    return { how, confirmed }
+    return { how, confirmed, marker: files.marker, stopFile: files.stopFile, pid: readMarkerPid(files.marker) }
+  }
+
+  // -- window keep-awake ----------------------------------------------------
+  //
+  // The countdown guard above only covers the last seconds. A laptop whose OS
+  // sleep timeout is close to the plugin's idle threshold can enter Modern
+  // Standby before any countdown begins; the machine then never reaches the
+  // idle threshold while the window is open. This second, long-lived guard
+  // holds ES_SYSTEM_REQUIRED for the whole eligible window and ends on the
+  // window close, a switch-off, or the disappearance of this Host process. A
+  // one-shot window is an alarm: its upcoming occurrence is also worth waiting
+  // for awake, otherwise a laptop sleep timeout can skip the one occurrence.
+  let windowKeeper = null
+  let windowKeeperBusy = false
+  let windowKeeperGeneration = 0
+
+  const windowKeeperTarget = (gate) => {
+    if (
+      process.platform !== 'win32' ||
+      !currentKeepAwakeInWindow() ||
+      !state.monitoring ||
+      !currentArmed()
+    ) {
+      return null
+    }
+    const now = new Date()
+    const nowMs = now.getTime()
+    if (currentIgnoreWindows()) {
+      return { end: nowMs + ALL_DAY_KEEP_AWAKE_HOLD_MS, kind: 'all-day', reason: 'immediate mode' }
+    }
+    const windows = currentWindows()
+    if (windows.length === 0) {
+      return {
+        end: nowMs + ALL_DAY_KEEP_AWAKE_HOLD_MS,
+        kind: 'all-day',
+        reason: 'all day',
+      }
+    }
+    if (gate.inWindow && gate.active !== null) {
+      const end = windowEndInstant(gate.active, now).getTime()
+      if (end > nowMs) return { end, kind: 'window', reason: `${gate.active.start}-${gate.active.end}` }
+    }
+    // Daily/count windows only hold while open; a one-shot window also holds
+    // while its single upcoming occurrence is still ahead.
+    let best = null
+    for (const window of windows) {
+      if (window.repeat !== 'once' || window.used === true) continue
+      if (window.enabled === false) continue
+      if (typeof window.skipUntil === 'string' && Date.parse(window.skipUntil) > nowMs) continue
+      const interval = occurrenceInterval(window, window.date)
+      if (interval === null) continue
+      if (interval.end.getTime() <= nowMs) continue
+      if (interval.start.getTime() <= nowMs) continue
+      if (best === null || interval.end.getTime() < best.end) {
+        best = {
+          end: interval.end.getTime(),
+          kind: 'once',
+          reason: `once ${window.date} ${window.start}-${window.end}`,
+        }
+      }
+    }
+    return best
+  }
+
+  const stopWindowKeeper = (reason) => {
+    const wasActive =
+      windowKeeper !== null || windowKeeperBusy || state.keepAwake?.active === true || state.keepAwake?.starting === true
+    windowKeeperGeneration += 1
+    try {
+      writeFileSync(join(ownedDir(), WINDOW_KEEP_AWAKE_STOP), `${reason ?? ''}\n`, 'utf8')
+    } catch {
+      // The stop file is best effort; the HostPid check is the backstop.
+    }
+    windowKeeper = null
+    if (wasActive) {
+      state.keepAwake = { active: false, starting: false, at: iso(Date.now()), reason: reason ?? 'stopped' }
+      logLine(`window keep-awake released: ${reason ?? 'stopped'}`)
+      log(`window keep-awake released: ${reason ?? 'stopped'}`)
+      writeState()
+    }
+  }
+
+  const startWindowKeeper = (target) => {
+    if (windowKeeperBusy) return
+    const targetEnd = target.end
+    const targetReason = target.reason
+    const targetKind = target.kind
+    const hold = Math.max(1, Math.ceil((targetEnd - Date.now()) / 1000) + KEEP_AWAKE_MARGIN_SECONDS)
+    const generation = windowKeeperGeneration
+    windowKeeperBusy = true
+    state.keepAwake = {
+      active: false,
+      starting: true,
+      targetEnd: iso(targetEnd),
+      reason: targetReason,
+      kind: targetKind,
+      at: iso(Date.now()),
+    }
+    const stopFile = join(ownedDir(), WINDOW_KEEP_AWAKE_STOP)
+    holdSystemAwake(hold, {
+      names: {
+        script: WINDOW_KEEP_AWAKE_SCRIPT,
+        wrapper: WINDOW_KEEP_AWAKE_WRAPPER,
+        marker: WINDOW_KEEP_AWAKE_MARKER,
+      },
+      stopFile,
+      hostPid: process.pid,
+    })
+      .then((guard) => {
+        windowKeeperBusy = false
+        if (generation !== windowKeeperGeneration) return
+        if (disposed || !state.monitoring || !currentArmed()) {
+          stopWindowKeeper('no longer needed')
+          writeState()
+          return
+        }
+        if (guard === null || !guard.confirmed) {
+          windowKeeper = null
+          state.keepAwake = {
+            active: false,
+            starting: false,
+            error: guard === null ? 'wake guard could not be armed' : 'wake guard did not confirm',
+            at: iso(Date.now()),
+            targetEnd: iso(targetEnd),
+            reason: targetReason,
+          }
+          logLine('window keep-awake could not be armed')
+          writeState()
+          return
+        }
+        windowKeeper = {
+          targetEnd,
+          startedAt: Date.now(),
+          how: guard.how,
+          pid: guard.pid,
+          marker: guard.marker,
+          stopFile,
+          reason: targetReason,
+          kind: targetKind,
+        }
+        state.keepAwake = {
+          active: true,
+          how: guard.how,
+          confirmed: true,
+          pid: guard.pid,
+          startedAt: iso(windowKeeper.startedAt),
+          targetEnd: iso(targetEnd),
+          reason: targetReason,
+          kind: targetKind,
+        }
+        logLine(`window keep-awake armed: ${guard.how} for ${hold}s until ${iso(targetEnd)} (${targetReason})`)
+        writeState()
+        // The window may have closed while the helper was starting.
+        syncWindowKeeper()
+      })
+      .catch((error) => {
+        windowKeeperBusy = false
+        windowKeeper = null
+        const message = error instanceof Error ? error.message : String(error)
+        state.keepAwake = {
+          active: false,
+          starting: false,
+          error: message,
+          at: iso(Date.now()),
+          targetEnd: iso(targetEnd),
+          reason: targetReason,
+        }
+        warn(`window keep-awake failed: ${message}`)
+        writeState()
+      })
+  }
+
+  const syncWindowKeeper = () => {
+    const gate = currentGate(Date.now())
+    const target = windowKeeperTarget(gate)
+    if (target === null) {
+      if (windowKeeper !== null || state.keepAwake?.active === true || state.keepAwake?.starting === true) {
+        stopWindowKeeper(gate.inWindow ? 'keep-awake disabled' : 'no keep-awake target')
+      }
+      return
+    }
+    if (windowKeeperBusy) return
+    const desiredEnd = target.end
+    if (
+      windowKeeper !== null &&
+      target.kind === 'all-day' &&
+      windowKeeper.kind === 'all-day' &&
+      windowKeeper.targetEnd - Date.now() > ALL_DAY_KEEP_AWAKE_RENEW_MS
+    ) {
+      return
+    }
+    if (windowKeeper !== null && windowKeeper.targetEnd === desiredEnd) return
+    if (windowKeeper !== null) stopWindowKeeper('window end changed')
+    startWindowKeeper(target)
   }
 
   /**
@@ -1930,7 +2596,7 @@ export function apply(ctx, rawConfig) {
    * Record that a window fired.
    *
    * A temporary window is removed; a persistent one stays and only loses quota
-   * (count) or is marked used (today). Written through the config editor, so
+   * (count) or is marked used (once). Written through the config editor, so
    * the Settings page and the next start agree with what happened.
    */
   const consumeFiredWindow = async (target) => {
@@ -1956,6 +2622,28 @@ export function apply(ctx, rawConfig) {
     } catch (error) {
       warn(`could not record the window firing: ${error instanceof Error ? error.message : String(error)}`)
     }
+  }
+
+  /**
+   * Clear the one-shot "ignore windows" override after the action commits.
+   *
+   * This is deliberately only done at commit: cancelling the countdown must
+   * keep the immediate mode armed. Clearing it here means the next boot follows
+   * the user's configured windows again instead of silently staying immediate.
+   */
+  const consumeImmediateMode = async () => {
+    if (!currentIgnoreWindows()) return
+    try {
+      // One-shot means one shot: disarm the master switch too, so a reboot
+      // on the same day cannot immediately trigger again through the old
+      // windows (for example an unconsumed all-day once window).
+      await saveConfig({ ignoreWindows: false, armed: false })
+      state.lastImmediate = { at: iso(Date.now()), consumed: true }
+      log('immediate mode consumed; master switch disarmed')
+    } catch (error) {
+      warn(`could not clear the immediate mode: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    writeState(undefined, true)
   }
 
   /**
@@ -2047,6 +2735,11 @@ export function apply(ctx, rawConfig) {
     }
 
     await consumeFiredWindow(committing.window)
+    await consumeImmediateMode()
+    // A consumed window may no longer be a keep-awake target (a once row is now
+    // used, a counted row may be exhausted). Release/refresh the long-lived
+    // guard before the final hand-over.
+    syncWindowKeeper()
 
     // The wake guard was started a few seconds earlier; here it must have
     // confirmed, because the command that follows may outlive this process.
@@ -2067,6 +2760,7 @@ export function apply(ctx, rawConfig) {
       log(`DRY RUN: would run the ${config.action} now`)
       logLine(`dry run: ${plan.program} ${plan.args.join(' ')} (not executed)`)
       pending = null
+      syncWindowKeeper()
       writeState({ dryRunTriggered: true }, true)
       return
     }
@@ -2082,6 +2776,8 @@ export function apply(ctx, rawConfig) {
         state.lastError = `the system refused the ${config.action} action`
         warn(state.lastError)
         logLine('power command refused; DSH left running')
+        pending = null
+        syncWindowKeeper()
         writeState(undefined, true)
         return
       }
@@ -2104,6 +2800,8 @@ export function apply(ctx, rawConfig) {
       state.lastError = `the system refused the ${config.action} action`
       warn(state.lastError)
       logLine('power action refused; DSH left running')
+      pending = null
+      syncWindowKeeper()
       writeState(undefined, true)
       return
     }
@@ -2122,6 +2820,7 @@ export function apply(ctx, rawConfig) {
         logLine('the power action did not happen (aborted outside the plugin); the countdown was dropped')
         log('the shutdown was aborted outside the plugin; the countdown was dropped')
         reschedule()
+        syncWindowKeeper()
         writeState(undefined, true)
       },
       Math.max(6_000, committing.dueAt - Date.now() + 12_000),
@@ -2283,6 +2982,7 @@ export function apply(ctx, rawConfig) {
   const msUntilGateChange = () => {
     const now = Date.now()
     const date = new Date(now)
+    if (currentIgnoreWindows()) return null
     const windows = currentWindows()
     if (windows.length === 0) return null
     const nowGate = windowStateAt(date, windows)
@@ -2290,28 +2990,13 @@ export function apply(ctx, rawConfig) {
       if (nowGate.active === null) return null
       return Math.max(200, windowEndInstant(nowGate.active, date).getTime() - now + 500)
     }
-    let best = null
-    const minutesNow = date.getHours() * 60 + date.getMinutes()
-    const secondsIntoMinute = date.getSeconds() * 1000 + date.getMilliseconds()
-    const consider = (delta) => {
-      if (!Number.isFinite(delta) || delta < 0) return
-      best = best === null ? delta : Math.min(best, delta)
-    }
+    let next = null
     for (const window of windows) {
-      if (window.repeat === 'today' && window.date !== localDateKey(date)) continue
-      if (window.repeat === 'count' && (window.remaining ?? 0) <= 0) continue
-      if (typeof window.skipUntil === 'string' && Date.parse(window.skipUntil) > now) {
-        consider(Date.parse(window.skipUntil) - now)
-        continue
-      }
-      if (typeof window.expiresAt === 'string' && Date.parse(window.expiresAt) > now) {
-        consider(Date.parse(window.expiresAt) - now)
-      }
-      let deltaMinutes = window.startMinutes - minutesNow
-      if (deltaMinutes < 0) deltaMinutes += 24 * 60
-      consider(deltaMinutes * 60_000 - secondsIntoMinute)
+      const at = nextOpenInstant(window, date)
+      if (at === null) continue
+      if (next === null || at.getTime() < next) next = at.getTime()
     }
-    return best === null ? null : Math.max(200, best + 500)
+    return next === null ? null : Math.max(200, next - now + 500)
   }
 
   /**
@@ -2343,23 +3028,29 @@ export function apply(ctx, rawConfig) {
     }
     if (pending === null && currentArmed()) {
       const deadline = state.lastActivityAt + currentIdleMinutes() * 60_000
-      // Record both clocks: a suspend advances the wall clock only.
-      const scheduledWall = Date.now()
-      const scheduledMonotonic = monotonicNow()
-      idleTimer = later(() => {
-        idleTimer = null
-        const late = Date.now() - deadline
-        const suspended = suspendDetected({
-          wallElapsed: Date.now() - scheduledWall,
-          monotonicElapsed: monotonicNow() - scheduledMonotonic,
-          lateMs: late,
-        })
-        if (suspended) {
-          state.lastActivityAt = Date.now()
-          logLine(`the machine was suspended for ${Math.round(late / 1000)}s (wall clock only); the idle clock restarted`)
-        }
-        tick()
-      }, Math.max(250, deadline - Date.now()))
+      // Only arm the idle timer while the threshold is still ahead. When the tree
+      // is already past the threshold and the window is closed, tick() did not arm
+      // a countdown; re-arming a timer for a past deadline would spin every 250 ms
+      // until the window opens. The gate timer wakes us at that boundary instead.
+      if (deadline > Date.now()) {
+        // Record both clocks: a suspend advances the wall clock only.
+        const scheduledWall = Date.now()
+        const scheduledMonotonic = monotonicNow()
+        idleTimer = later(() => {
+          idleTimer = null
+          const late = Date.now() - deadline
+          const suspended = suspendDetected({
+            wallElapsed: Date.now() - scheduledWall,
+            monotonicElapsed: monotonicNow() - scheduledMonotonic,
+            lateMs: late,
+          })
+          if (suspended) {
+            state.lastActivityAt = Date.now()
+            logLine(`the machine was suspended for ${Math.round(late / 1000)}s (wall clock only); the idle clock restarted`)
+          }
+          tick()
+        }, deadline - Date.now())
+      }
     }
     const gateDelay = msUntilGateChange()
     if (gateDelay !== null) {
@@ -2399,7 +3090,9 @@ export function apply(ctx, rawConfig) {
     state.stats.ticks += 1
     const armed = currentArmed()
     const windows = currentWindows()
-    const gate = windowStateAt(new Date(), windows)
+    const gate = currentGate(Date.now())
+    const wasInWindow = state.inWindow
+    const hadGateState = gateInitialized
 
     // The deep pass only runs when it can still change the decision: a
     // countdown is running, or the idle threshold has been reached.
@@ -2415,6 +3108,7 @@ export function apply(ctx, rawConfig) {
     state.windows = windows.map(serializeWindow)
     state.inWindow = gate.inWindow
     state.opensInMinutes = gate.opensInMinutes
+    state.windowsStale = windows.length > 0 && !gate.inWindow && gate.opensInMinutes === null
 
     // Temporary windows that ran out of life disappear by themselves.
     pruneExpiredWindows().catch((error) => warn(`prune failed: ${error?.message ?? error}`))
@@ -2441,8 +3135,39 @@ export function apply(ctx, rawConfig) {
       if (idleSeconds >= threshold) arm('idle')
     }
 
+    // Make the silent "switch is on, but no window will ever fire again" state
+    // visible in the durable log and the status snapshot.
+    const idleForBlock = (Date.now() - state.lastActivityAt) / 1000
+    if (pending === null && idleForBlock >= threshold) {
+      if (!gate.inWindow) {
+        const reason = state.windowsStale ? 'windows-stale' : 'outside-window'
+        const key =
+          `${reason}:` +
+          state.windows
+            .map((window) => `${window.start}-${window.end}:${window.repeat}:${window.date ?? ''}:${window.used ? 1 : 0}:${window.remaining ?? ''}`)
+            .join(',')
+        if (lastBlockedKey !== key) {
+          lastBlockedKey = key
+          state.lastBlocked = { at: iso(Date.now()), reason, idleSeconds: Math.round(idleForBlock) }
+          logLine(`idle threshold reached but no window can fire (${reason}); waiting`)
+          log(`idle threshold reached but no window can fire (${reason})`)
+        }
+      } else {
+        lastBlockedKey = null
+      }
+    } else {
+      lastBlockedKey = null
+    }
+
+    if (hadGateState && wasInWindow !== gate.inWindow) {
+      const detail = gate.active === null ? '' : ` (${gate.active.start}-${gate.active.end})`
+      logLine(`window gate ${gate.inWindow ? 'opened' : 'closed'}${detail}`)
+    }
+    gateInitialized = true
+
     writeState()
     reschedule()
+    syncWindowKeeper()
   }
 
   // -- commands -------------------------------------------------------------
@@ -2453,15 +3178,15 @@ export function apply(ctx, rawConfig) {
     const idleSeconds = Math.max(0, Math.round((time - state.lastActivityAt) / 1000))
     const armed = currentArmed()
     const windows = currentWindows()
-    const gate = windowStateAt(new Date(time), windows)
+    const gate = currentGate(time)
     const windowText = (window) => {
       const repeat =
-        window.repeat === 'today'
-          ? `today(${window.date}${window.used ? ',used' : ''})`
+        window.repeat === 'once'
+          ? `once(${window.date}${window.used ? ',used' : ''})`
           : window.repeat === 'count'
             ? `x${window.remaining ?? 0}`
             : 'daily'
-      return `${window.start}-${window.end}[${repeat},${window.persistent ? 'persistent' : 'temporary'}]`
+      return `${window.start}-${window.end}[${repeat},${window.persistent ? 'persistent' : 'temporary'}${window.enabled === false ? ',off' : ''}]`
     }
     const lines = [
       `switch=${armed ? 'on' : 'off'} monitoring=${state.monitoring ? 'running' : 'stopped'} action=${config.action} dryRun=${config.dryRun}`,
@@ -2470,11 +3195,16 @@ export function apply(ctx, rawConfig) {
       `grace=${osGraceSeconds()}s platform=${process.platform}` +
         ` ${osOwnsCountdown() ? '(the OS owns the last seconds)' : '(the command runs at the deadline)'}`,
       `agents=${busy.rows.length} active=${busy.reasons.length > 0}`,
+      `keepAwakeInWindow=${currentKeepAwakeInWindow()} windowKeepAwake=${state.keepAwake?.active === true ? state.keepAwake.how : 'inactive'}`,
     ]
     if (busy.reasons.length > 0) lines.push(`activeBecause: ${busy.reasons.join(', ')}`)
     else if (!armed) lines.push('the switch is off; nothing happens until it is on')
     else if (!gate.inWindow) {
-      lines.push(`outside every time window; the next one opens in ${gate.opensInMinutes} min`)
+      lines.push(
+        gate.opensInMinutes === null
+          ? 'outside every time window; no future opening (all windows are stale)'
+          : `outside every time window; the next one opens in ${gate.opensInMinutes} min`,
+      )
     } else if (idleSeconds >= currentIdleMinutes() * 60 - config.tickSeconds) {
       lines.push('threshold reached; a countdown starts on the next tick')
     } else {
@@ -2513,6 +3243,7 @@ export function apply(ctx, rawConfig) {
     try {
       await editor.edit(entry, (current) => ({ ...current, ...patch }))
       state.lastSave = { at: iso(Date.now()), patch, ok: true, error: null }
+      logLine(`config saved: ${JSON.stringify(patch)}`)
       bumpRevision('config')
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -2527,7 +3258,11 @@ export function apply(ctx, rawConfig) {
     if (!currentArmed()) return 'the switch is off'
     if (!state.monitoring) return 'monitoring is not running'
     const gate = currentGate(Date.now())
-    if (!gate.inWindow) return `outside every time window (next opens in ${gate.opensInMinutes} min)`
+    if (!gate.inWindow) {
+      return gate.opensInMinutes === null
+        ? 'no window can fire (all windows are stale)'
+        : `outside every time window (next opens in ${gate.opensInMinutes} min)`
+    }
     return undefined
   }
 
@@ -2684,6 +3419,11 @@ export function apply(ctx, rawConfig) {
 
             const patch = {}
             if (typeof body?.armed === 'boolean') patch.armed = body.armed
+            if (typeof body?.keepAwakeInWindow === 'boolean') patch.keepAwakeInWindow = body.keepAwakeInWindow
+            if (typeof body?.waitingForUserCountsAsIdle === 'boolean') {
+              patch.waitingForUserCountsAsIdle = body.waitingForUserCountsAsIdle
+            }
+            if (typeof body?.ignoreWindows === 'boolean') patch.ignoreWindows = body.ignoreWindows
             if (body?.idleMinutes !== undefined) {
               const minutes = Number(body.idleMinutes)
               if (!Number.isFinite(minutes) || minutes < MIN_IDLE_MINUTES || minutes > MAX_IDLE_MINUTES) {
@@ -2719,6 +3459,9 @@ export function apply(ctx, rawConfig) {
               }
               patch.windows = normalized.map(serializeWindow)
             }
+            // Turning the master switch off ends the one-shot immediate mode
+            // too, so the next arming goes back to the configured windows.
+            if (patch.armed === false) patch.ignoreWindows = false
             if (Object.keys(patch).length === 0) {
               reply(400, { ok: false, error: 'nothing to change' })
               return
@@ -2756,7 +3499,7 @@ export function apply(ctx, rawConfig) {
     const definition = {
       name: 'idle-shutdown',
       description: 'Inspect or control the idle-shutdown monitor (status, on, off, cancel, skip, now, reactivate)',
-      input: { hint: 'status | on | off | cancel | skip | now | reactivate [today|count|daily]' },
+      input: { hint: 'status | on | off | cancel | skip | now | reactivate [once|count|daily]' },
       handler: async (invocation) => {
         const verb = String(invocation?.rawInput ?? '').trim().toLowerCase()
         if (verb === '' || verb === 'status') return { kind: 'success', text: describeStatus() }
@@ -2783,7 +3526,7 @@ export function apply(ctx, rawConfig) {
         }
         if (verb === 'on' || verb === 'off') {
           try {
-            await saveConfig({ armed: verb === 'on' })
+            await saveConfig(verb === 'on' ? { armed: true } : { armed: false, ignoreWindows: false })
           } catch (error) {
             return {
               kind: 'error',
@@ -2797,7 +3540,8 @@ export function apply(ctx, rawConfig) {
           }
         }
         if (verb === 'reactivate' || verb.startsWith('reactivate ')) {
-          const mode = (verb.split(/\s+/)[1] ?? 'today').toLowerCase()
+          let mode = (verb.split(/\s+/)[1] ?? 'once').toLowerCase()
+          if (mode === 'today') mode = 'once'
           if (!REACTIVATIONS.includes(mode)) {
             return { kind: 'error', text: `reactivate needs one of: ${REACTIVATIONS.join(', ')}` }
           }
@@ -2874,15 +3618,25 @@ export function apply(ctx, rawConfig) {
     state.lastMonitoring = { startedAt: iso(Date.now()), adaptive: true }
     bumpRevision('config')
     log('monitoring started')
+    logLine('monitoring started')
     tick({ reconcile: true })
     reschedule()
   }
 
   const stopMonitoring = (reason) => {
-    clearSchedules()
-    if (state.monitoring) log(`monitoring stopped: ${reason}`)
+    const wasMonitoring = state.monitoring
+    if (wasMonitoring) log(`monitoring stopped: ${reason}`)
+    // Flip the flag first: cancelPending() calls reschedule()/flushSoon(), and
+    // those must see the monitor as already stopped instead of restarting
+    // timers or recursively calling stopMonitoring while we tear down.
     state.monitoring = false
+    if (pending !== null && pending.phase === 'countdown') {
+      cancelPending(reason ? `monitoring stopped: ${reason}` : 'monitoring stopped')
+    }
+    clearSchedules()
+    if (wasMonitoring) logLine(`monitoring stopped: ${reason}`)
     unbindEvents()
+    stopWindowKeeper(reason ?? 'monitoring stopped')
     state.lastMonitoring = { ...(state.lastMonitoring ?? {}), stoppedAt: iso(Date.now()), reason }
     writeState(undefined, true)
     bumpRevision('config')
@@ -2915,6 +3669,7 @@ export function apply(ctx, rawConfig) {
     clearSchedules()
     state.monitoring = false
     unbindEvents()
+    stopWindowKeeper('plugin unloaded')
     for (const handle of timers) clearTimeout(handle)
     timers.clear()
     if (pending !== null && pending.phase === 'countdown') {
