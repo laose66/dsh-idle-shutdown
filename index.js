@@ -941,6 +941,9 @@ export function resolveConfig(raw) {
     // Optional: treat a session that is waiting for a human answer, plan review
     // or approval as idle. Off by default to keep the conservative behavior.
     waitingForUserCountsAsIdle: boolean(source.waitingForUserCountsAsIdle, false),
+    // Optional one-shot override: ignore all time windows and act as all-day
+    // until the first committed shutdown; the flag clears itself at that point.
+    ignoreWindows: boolean(source.ignoreWindows, false),
     // DSH is closed by the shutdown itself, so there is no close-first knob and\r
     // no second action to choose.\r
     action: 'shutdown',
@@ -1010,6 +1013,8 @@ export const Config = Schema?.object({
   waitingGraceMinutes: Schema.number().min(0).default(10),
   /** Treat a session waiting for a user answer, plan review or approval as idle. */
   waitingForUserCountsAsIdle: Schema.boolean().default(false).volatile(),
+  /** One-shot override: ignore the configured windows until the first trigger. */
+  ignoreWindows: Schema.boolean().default(false).volatile(),
   action: Schema.union(ACTIONS).default('shutdown'),
   closeLeadSeconds: Schema.number().step(1).min(MIN_OS_GRACE_SECONDS).max(MAX_OS_GRACE_SECONDS).default(DEFAULT_OS_GRACE_SECONDS),
   logMaxKB: Schema.number().step(1).min(0).default(256),
@@ -1055,7 +1060,10 @@ export function apply(ctx, rawConfig) {
 
   const currentArmed = () => live('armed', config.armed) === true
   const currentWindows = () => normalizeWindows(live('windows', config.windows))
-  const currentGate = (time) => windowStateAt(new Date(time), currentWindows())
+  /** One-shot override that ignores the configured windows until the first trigger. */
+  const currentIgnoreWindows = () => live('ignoreWindows', config.ignoreWindows) === true
+  const currentGate = (time) =>
+    windowStateAt(new Date(time), currentIgnoreWindows() ? [] : currentWindows())
   /** Hold an OS power request while an eligible window is open. */
   const currentKeepAwakeInWindow = () => live('keepAwakeInWindow', config.keepAwakeInWindow) === true
   /** Whether explicit user-question/approval waits should count as idle. */
@@ -2025,7 +2033,7 @@ export function apply(ctx, rawConfig) {
     const now = Date.now()
     const armed = currentArmed()
     const windows = currentWindows()
-    const gate = windowStateAt(new Date(now), windows)
+    const gate = currentGate(now)
     // Optimistic "recent activity" markers are only trusted while the grace
     // window lasts; the deep pass replaces the whole list on its next run.
     const liveReasons = state.busyReasons.filter((reason) => {
@@ -2056,6 +2064,7 @@ export function apply(ctx, rawConfig) {
         osOwnsCountdown: osOwnsCountdown(),
         waitingGraceMinutes: config.waitingGraceMinutes,
         waitingForUserCountsAsIdle: currentWaitingForUserCountsAsIdle(),
+        ignoreWindows: currentIgnoreWindows(),
         keepAwakeInWindow: currentKeepAwakeInWindow(),
         dryRun: config.dryRun,
       },
@@ -2152,6 +2161,7 @@ export function apply(ctx, rawConfig) {
       payload.config?.warningSeconds,
       payload.config?.keepAwakeInWindow,
       payload.config?.waitingForUserCountsAsIdle,
+      payload.config?.ignoreWindows,
       payload.config?.dryRun,
       payload.windowsStale,
       JSON.stringify(payload.keepAwake ?? null),
@@ -2384,6 +2394,9 @@ export function apply(ctx, rawConfig) {
     }
     const now = new Date()
     const nowMs = now.getTime()
+    if (currentIgnoreWindows()) {
+      return { end: nowMs + ALL_DAY_KEEP_AWAKE_HOLD_MS, kind: 'all-day', reason: 'immediate mode' }
+    }
     const windows = currentWindows()
     if (windows.length === 0) {
       return {
@@ -2612,6 +2625,28 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * Clear the one-shot "ignore windows" override after the action commits.
+   *
+   * This is deliberately only done at commit: cancelling the countdown must
+   * keep the immediate mode armed. Clearing it here means the next boot follows
+   * the user's configured windows again instead of silently staying immediate.
+   */
+  const consumeImmediateMode = async () => {
+    if (!currentIgnoreWindows()) return
+    try {
+      // One-shot means one shot: disarm the master switch too, so a reboot
+      // on the same day cannot immediately trigger again through the old
+      // windows (for example an unconsumed all-day once window).
+      await saveConfig({ ignoreWindows: false, armed: false })
+      state.lastImmediate = { at: iso(Date.now()), consumed: true }
+      log('immediate mode consumed; master switch disarmed')
+    } catch (error) {
+      warn(`could not clear the immediate mode: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    writeState(undefined, true)
+  }
+
+  /**
    * Remove temporary windows whose lifecycle has ended.
    *
    * A persistent window is never removed — it only becomes inert. A temporary
@@ -2700,6 +2735,7 @@ export function apply(ctx, rawConfig) {
     }
 
     await consumeFiredWindow(committing.window)
+    await consumeImmediateMode()
     // A consumed window may no longer be a keep-awake target (a once row is now
     // used, a counted row may be exhausted). Release/refresh the long-lived
     // guard before the final hand-over.
@@ -2946,6 +2982,7 @@ export function apply(ctx, rawConfig) {
   const msUntilGateChange = () => {
     const now = Date.now()
     const date = new Date(now)
+    if (currentIgnoreWindows()) return null
     const windows = currentWindows()
     if (windows.length === 0) return null
     const nowGate = windowStateAt(date, windows)
@@ -3053,7 +3090,7 @@ export function apply(ctx, rawConfig) {
     state.stats.ticks += 1
     const armed = currentArmed()
     const windows = currentWindows()
-    const gate = windowStateAt(new Date(), windows)
+    const gate = currentGate(Date.now())
     const wasInWindow = state.inWindow
     const hadGateState = gateInitialized
 
@@ -3141,7 +3178,7 @@ export function apply(ctx, rawConfig) {
     const idleSeconds = Math.max(0, Math.round((time - state.lastActivityAt) / 1000))
     const armed = currentArmed()
     const windows = currentWindows()
-    const gate = windowStateAt(new Date(time), windows)
+    const gate = currentGate(time)
     const windowText = (window) => {
       const repeat =
         window.repeat === 'once'
@@ -3386,6 +3423,7 @@ export function apply(ctx, rawConfig) {
             if (typeof body?.waitingForUserCountsAsIdle === 'boolean') {
               patch.waitingForUserCountsAsIdle = body.waitingForUserCountsAsIdle
             }
+            if (typeof body?.ignoreWindows === 'boolean') patch.ignoreWindows = body.ignoreWindows
             if (body?.idleMinutes !== undefined) {
               const minutes = Number(body.idleMinutes)
               if (!Number.isFinite(minutes) || minutes < MIN_IDLE_MINUTES || minutes > MAX_IDLE_MINUTES) {
@@ -3421,6 +3459,9 @@ export function apply(ctx, rawConfig) {
               }
               patch.windows = normalized.map(serializeWindow)
             }
+            // Turning the master switch off ends the one-shot immediate mode
+            // too, so the next arming goes back to the configured windows.
+            if (patch.armed === false) patch.ignoreWindows = false
             if (Object.keys(patch).length === 0) {
               reply(400, { ok: false, error: 'nothing to change' })
               return
@@ -3485,7 +3526,7 @@ export function apply(ctx, rawConfig) {
         }
         if (verb === 'on' || verb === 'off') {
           try {
-            await saveConfig({ armed: verb === 'on' })
+            await saveConfig(verb === 'on' ? { armed: true } : { armed: false, ignoreWindows: false })
           } catch (error) {
             return {
               kind: 'error',

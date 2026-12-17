@@ -17,6 +17,7 @@
 | `enabled` | `true` | 条目总开关；`false` 时插件与界面都不加载 |
 | `armed` | `true` | 标题栏电源开关；关闭时停止监控、取消尚可撤销的倒计时并释放防休眠请求 |
 | `windows` | `[{ start: '23:00', end: '07:00', repeat: 'daily', persistent: true }]` | 允许触发的时间段；空数组表示全天 |
+| `ignoreWindows` | `false` | 一次性立即生效模式：忽略所有时间段，打开时同时打开总开关，提交一次后关闭该模式和总开关；关闭总开关也会结束该模式。可热改，设置页提供开关 |
 | `idleMinutes` | `30` | 所有对话空闲多久后开始倒计时。允许小数，最小 `0.05`（3 秒，仅测试），最大 `180`（3 小时） |
 | `warningSeconds` | `60` | 可撤销倒计时秒数；`0` 表示立即进入提交；最大 `1800`（30 分钟） |
 | `closeLeadSeconds` | `3` | 最后进入不可撤销提交阶段的秒数；范围 3–60。Windows 由系统持有截止时间，macOS/Linux 到点执行 |
@@ -59,6 +60,7 @@
     armed: true
     keepAwakeInWindow: true
     waitingForUserCountsAsIdle: true
+    ignoreWindows: false
     idleMinutes: 10
     warningSeconds: 60
     windows:
@@ -78,6 +80,7 @@
 - **限次数 `count`**：每次触发减一；减到 0 后失效（如果 `persistent` 为 `false` 则删除）。
 - **临时 `persistent: false`**：到达生命周期终点后自动删除；临时 `once` 在目标轮结束后删除。
 - **重新激活**：设置页把失效行的“重复”重新选择，或使用 `/idle-shutdown reactivate [once|count|daily]`。重新激活的持久行会恢复为启用状态。
+- **立即生效 `ignoreWindows`**：这是独立于时间段的临时覆盖，不消耗或修改 `windows`；成功提交一次关机后自动写回 `false` 并关闭 `armed`，关闭总开关也会清除。
 
 ## 状态文件与持久日志
 
@@ -89,7 +92,7 @@
 
 - 基础：`version`、`pid`、`runtime`、`armed`、`monitoring`、`updatedAt`、`windows`。
 - 时间判定：`inWindow`、`opensInMinutes`、`windowsStale`、`idleSeconds`、`lastActivityAt`。
-- 活跃判定：`active`、`activeReasons`、`agents`、`agentCount`、`activeCount`、`pendingInput`。每个 Agent 行还带有 `waitingForUser` 与 `pendingUserWait`，用于区分“执行中”和“等待用户回答/审批”；配置快照中带 `waitingForUserCountsAsIdle`。
+- 活跃判定：`active`、`activeReasons`、`agents`、`agentCount`、`activeCount`、`pendingInput`。每个 Agent 行还带有 `waitingForUser` 与 `pendingUserWait`，用于区分“执行中”和“等待用户回答/审批”；配置快照中带 `waitingForUserCountsAsIdle` 与 `ignoreWindows`。
 - 倒计时：`pending`（`phase`、`window`、`remainingSeconds`、`graceSeconds`、`cancelSeconds`、`canCancel`）。
 - 防休眠：`keepAwake`（`active`、`how`、`pid`、`targetEnd`、`reason` 等）。
 - 历史与诊断：`triggerCount`、`lastTrigger`、`lastCancel`、`lastSkip`、`lastConsume`、`lastExpire`、`lastReactivate`、`lastAbort`、`lastAction`、`lastBlocked`、`lastSave`、`lastError`、`stats`、`files`。

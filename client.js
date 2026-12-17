@@ -151,6 +151,8 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
       'timing.keepAwakeHint': '开启后，在有效时间段内、以及已设置的“仅一次”生效前，保持系统不因空闲而睡眠（不点亮屏幕）。合盖或手动睡眠仍可能让系统休眠；当前仅在 Windows 生效。',
       'timing.waitingAsIdle': '等待用户回答/批准时也视作空闲',
       'timing.waitingAsIdleHint': '开启后，会话在提问、等待计划确认或等待权限批准时不再阻止关机；空闲计时仍从最后一次会话活动开始。后台任务、终端活动和排队输入仍视为忙碌。',
+      'timing.ignoreWindows': '立即生效（忽略时间段）',
+      'timing.ignoreWindowsHint': '打开后忽略所有已配置的时间段：当前任何时间只要对话空闲达到阈值就进入倒计时。触发一次后会同时关闭此模式和总开关；打开它会同时打开总开关，关闭总开关也会结束此模式。',
       'windows.note.inert': '已失效，重新选择即激活',
       'windows.reactivatePick': '已失效：重新选择重复方式即可重新激活',
       'windows.add': '添加时间段',
@@ -191,6 +193,7 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
       'status.busy': '有活跃对话',
       'status.window.yes': '在时间段内',
       'status.window.no': '不在时间段内',
+      'status.ignoreWindows': '立即生效（忽略时间段）',
       'status.stale': '没有可触发的时间段',
       'status.staleHint': '已开启，但所有时间段都已失效或没有未来可触发的一轮；请重新设置重复方式。',
       'status.next': '下一个时间段在 {minutes} 分钟后开始',
@@ -242,6 +245,8 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
       'timing.keepAwakeHint': 'Hold the system awake while an eligible window is open or a one-shot occurrence is waiting to start (without lighting the display). Closing the lid or sleeping manually can still suspend it; currently Windows only.',
       'timing.waitingAsIdle': 'Treat waiting for the user as idle',
       'timing.waitingAsIdleHint': 'When on, an agent asking a question, waiting for a plan review, or waiting for approval no longer blocks shutdown. The idle clock still starts from the last activity. Jobs, terminals, and queued input still count as busy.',
+      'timing.ignoreWindows': 'Effective immediately (ignore time windows)',
+      'timing.ignoreWindowsHint': 'When on, all configured time windows are ignored: the countdown starts whenever the conversations are idle for the idle wait. One successful trigger turns this option and the master switch off; turning this option on also turns the master switch on, and turning the master switch off ends the mode.',
       'windows.note.inert': 'inactive - pick a repeat type to re-activate',
       'windows.reactivatePick': 'Inactive: pick a repeat type to re-activate it',
       'windows.hint': 'The action can only fire inside these ranges. Write an overnight range directly, such as 23:00 to 07:00. No range means all day.',
@@ -283,6 +288,7 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
       'status.busy': 'conversation active',
       'status.window.yes': 'inside a window',
       'status.window.no': 'outside every window',
+      'status.ignoreWindows': 'immediate mode (time windows ignored)',
       'status.stale': 'no window can fire',
       'status.staleHint': 'The switch is on, but every window is expired or has no future occurrence; pick a repeat type again to re-activate it.',
       'status.next': 'the next window opens in {minutes} min',
@@ -557,7 +563,8 @@ body[data-ds-dark-theme] .isw-titlebar[data-mode='switch'][data-on='true'][data-
     /** One-line human summary of the Host snapshot. */
     function describe(t, snapshot) {
       const parts = [snapshot.active ? t('status.busy') : t('status.idle')]
-      parts.push(snapshot.inWindow ? t('status.window.yes') : t('status.window.no'))
+      const ignoreWindows = snapshot.config?.ignoreWindows === true
+      parts.push(ignoreWindows ? t('status.ignoreWindows') : snapshot.inWindow ? t('status.window.yes') : t('status.window.no'))
       if (!snapshot.armed) parts.push(t('status.switchOff'))
       if (snapshot.windowsStale) parts.push(t('status.stale'))
       if (snapshot.pending) {
@@ -1139,6 +1146,7 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
     const [closeLeadSeconds, setCloseLeadSeconds] = React.useState(3)
     const [keepAwakeInWindow, setKeepAwakeInWindow] = React.useState(true)
     const [waitingForUserCountsAsIdle, setWaitingForUserCountsAsIdle] = React.useState(false)
+    const [ignoreWindows, setIgnoreWindows] = React.useState(false)
     const [error, setError] = React.useState(null)
     const [saved, setSaved] = React.useState(false)
     const [busy, setBusy] = React.useState(false)
@@ -1151,6 +1159,7 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
       if (typeof timing.waitingForUserCountsAsIdle === 'boolean') {
         setWaitingForUserCountsAsIdle(timing.waitingForUserCountsAsIdle)
       }
+      if (typeof timing.ignoreWindows === 'boolean') setIgnoreWindows(timing.ignoreWindows)
       // The title-bar picker can change the window list while Settings is
       // mounted. Refresh the draft only while the user has not touched it, so a
       // later Save cannot silently undo the picker's selection.
@@ -1178,6 +1187,7 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
       if (typeof timing.waitingForUserCountsAsIdle === 'boolean') {
         setWaitingForUserCountsAsIdle(timing.waitingForUserCountsAsIdle)
       }
+      if (typeof timing.ignoreWindows === 'boolean') setIgnoreWindows(timing.ignoreWindows)
       setError(null)
     }, [])
 
@@ -1254,6 +1264,7 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
       setCloseLeadSeconds(3)
       setKeepAwakeInWindow(true)
       setWaitingForUserCountsAsIdle(false)
+      setIgnoreWindows(false)
       setWindows([{ start: '23:00', end: '07:00', repeat: 'daily', persistent: true }])
     }
 
@@ -1277,7 +1288,7 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
       statusLines.push(
         `${snapshot.armed ? t('switch.on') : t('switch.off')} · ` +
           `${snapshot.active ? t('status.busy') : t('status.idle')} · ` +
-          `${snapshot.inWindow ? t('status.window.yes') : t('status.window.no')}`,
+          `${snapshot.config?.ignoreWindows === true ? t('status.ignoreWindows') : snapshot.inWindow ? t('status.window.yes') : t('status.window.no')}`,
       )
       if (!snapshot.inWindow && typeof snapshot.opensInMinutes === 'number') {
         statusLines.push(t('status.next').replace('{minutes}', String(snapshot.opensInMinutes)))
@@ -1374,6 +1385,38 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
         ),
       ),
       h('p', { className: 'isw-hint' }, statusLines.join('\n')),
+      h(
+        'div',
+        { className: 'isw-row' },
+        h('span', { className: 'isw-label' }, label('timing.ignoreWindows', '立即生效（忽略时间段）')),
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': ignoreWindows,
+            'aria-label': label('timing.ignoreWindows', '立即生效（忽略时间段）'),
+            className: 'isw-switch',
+            disabled: busy,
+            onClick: () => {
+              setSaved(false)
+              const next = !ignoreWindows
+              setIgnoreWindows(next)
+              if (next) setArmed(true)
+              save(next ? { ignoreWindows: true, armed: true } : { ignoreWindows: false }, { keepDrafts: true })
+            },
+          },
+          h('span', { className: 'isw-knob' }),
+        ),
+      ),
+      h(
+        'p',
+        { className: 'isw-hint' },
+        label(
+          'timing.ignoreWindowsHint',
+          '打开后忽略所有已配置的时间段：当前任何时间只要对话空闲达到阈值就进入倒计时。触发一次后会同时关闭此模式和总开关；打开它会同时打开总开关，关闭总开关也会结束此模式。',
+        ),
+      ),
       h('p', { className: 'isw-title' }, t('timing.title')),
       h(
         'div',
@@ -1659,6 +1702,7 @@ function createSettingsPage({ React, h, subscribeState, readState, writeState, a
                 armed,
                 keepAwakeInWindow,
                 waitingForUserCountsAsIdle,
+                ignoreWindows,
               }
               // Send the window list only after a local edit. Otherwise a
               // mounted Settings page would overwrite enabled flags changed by

@@ -7,7 +7,7 @@
 按顺序检查：
 
 1. **总开关与监控**：`/idle-shutdown status` 或状态文件里的 `armed`、`monitoring` 是否为 `true`？标题栏按钮是否点亮？
-2. **时间窗口**：状态文件 `inWindow` 是否为 `true`？`windowsStale` 是否为 `true`？失效的 `once` / `count` 定时需要重新选择重复方式或重新启用。
+2. **时间窗口**：状态文件 `inWindow` 是否为 `true`？`windowsStale` 是否为 `true`？失效的 `once` / `count` 定时需要重新选择重复方式或重新启用。如果不想使用时间段，可在设置页打开“立即生效（忽略时间段）”（`ignoreWindows`）；它会让当前这一轮忽略所有时间段，成功提交后自动关闭。
 3. **活跃对话**：`active`、`activeReasons` 是否非空？仍在运行的回合、步骤、后台任务、终端或排队输入都会阻止关机。若 `activeReasons` 含 `running-step:`，检查该会话是否正在等待 `ask_user_question`、`exit_plan_mode` 计划确认或权限审批；可开启 `waitingForUserCountsAsIdle` 将这类等待视作空闲。
 4. **空闲阈值与倒计时**：`idleSeconds` 是否达到 `idleMinutes × 60`？`pending` 是否进入 `countdown`？`lastBlocked` 是否记录了“被窗口挡住”？
 5. **系统是否已睡眠**：见下面的 [系统睡眠或 Modern Standby](#系统睡眠或-modern-standby)。机器睡着时插件无法触发。
@@ -47,6 +47,10 @@
 - 后台任务、终端活动和排队输入仍然会阻止关机，不会因这个开关被跳过。
 
 开关默认关闭。打开后如果仍然不关机，查看状态文件 `activeReasons` 是否包含 `job:`、`terminal:`、`pending-input:`，或该 Agent 的 `pendingUserWait` / `waitingForUser` 是否仍为 `true`；同时确认当前窗口（`inWindow`）和总开关（`armed`）。
+
+## 打开了“立即生效”但仍然不关机
+
+立即生效只忽略时间段，不会忽略活跃对话、后台任务、终端活动和排队输入。查看状态文件 `activeReasons`：如果包含 `job:`、`terminal:`、`pending-input:` 或 `running-step:`，仍然不会触发；等这些工作结束后、所有对话再空闲 `idleMinutes`，插件才会倒计时。该模式和总开关在成功提交后会自动关闭；如果取消倒计时，它会保持开启。
 
 ## 安装与更新
 

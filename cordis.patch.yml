@@ -32,6 +32,10 @@
         # ask_user_question / plan review, or a pending approval) counts as idle
         # immediately instead of blocking the shutdown.
         waitingForUserCountsAsIdle: false
+        # One-shot immediate mode: ignore all configured windows until the first
+        # committed shutdown, then clear itself. Turning the master switch off
+        # also ends this mode.
+        ignoreWindows: false
         # The last seconds of the countdown, owned by `shutdown /s /t <n>`.
         # Range 3-60; from these seconds on the action can no longer be undone.
         closeLeadSeconds: 3

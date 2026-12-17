@@ -31,6 +31,10 @@ jobs/终端   ─┘        │
 - 开关关闭时完全停止：不挂会话监听、不扫描、不设定时器。
 - 时间全部使用本机本地时间；`once` 的跨零点 occurrence 以起始日期为锚点。
 
+### 立即生效（忽略时间段）
+
+`ignoreWindows` 是单次覆盖开关，不改写 `windows`。为 true 时，`currentGate()` 用空时间段（全天）计算，`inWindow` 为真、`windowsStale` 为假，倒计时触发时 `pending.window` 为 `null`，因此不消耗原时间段；`msUntilGateChange()` 返回 `null`，长驻防休眠按全天 lease 处理。成功提交时 `consumeImmediateMode()` 通过配置编辑器写回 `ignoreWindows: false` 和 `armed: false`，使下次启动不会在原时间段上自动再次触发；取消倒计时不写回。保存 `/idle-shutdown/state` 的 `armed:false` 以及命令 `off` 也会把 `ignoreWindows` 一起关闭。
+
 ## 活跃判定
 
 回合/步骤状态、Agent 运行状态、jobs 和终端是“状态即忙”；其余依赖事件时间在 grace 窗口内判断。深扫（`jobs.list()`、终端）只在倒计时进行中或空闲已到阈值时执行，并有三条短路：

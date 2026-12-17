@@ -83,6 +83,7 @@ equal('defaults: warningSeconds', defaults.warningSeconds, 60)
 equal('defaults: tickSeconds', defaults.tickSeconds, 15)
 equal('defaults: waitingGraceMinutes', defaults.waitingGraceMinutes, 10)
 equal('defaults: waiting for the user is not idle', defaults.waitingForUserCountsAsIdle, false)
+equal('defaults: time windows are respected', defaults.ignoreWindows, false)
 equal('defaults: armed', defaults.armed, true)
 equal('defaults: windows', defaults.windows, DEFAULT_WINDOWS)
 equal('defaults: dryRun', defaults.dryRun, false)
@@ -93,6 +94,7 @@ equal(
   resolveConfig({ waitingForUserCountsAsIdle: true }).waitingForUserCountsAsIdle,
   true,
 )
+equal('config: time windows can be ignored', resolveConfig({ ignoreWindows: true }).ignoreWindows, true)
 // The last seconds of the countdown belong to the OS command: three of them are
 // enough for DSH to leave and too few to be a second, uncontrollable countdown.
 equal('defaults: the OS grace is three seconds', defaults.closeLeadSeconds, DEFAULT_OS_GRACE_SECONDS)
@@ -1076,6 +1078,44 @@ try {
   await waitingHost.run('cancel')
 } finally {
   waitingHost.dispose()
+}
+
+// One-shot immediate mode ignores the window list and clears itself at commit.
+const immediateStatePath = join(workdir, 'state-immediate-mode.json')
+const immediateHost = startHost(
+  {
+    ...hostConfig,
+    windows: [{ start: '09:00', end: '10:00', repeat: 'daily', persistent: true, enabled: false }],
+    ignoreWindows: true,
+    idleMinutes: 0.05,
+    warningSeconds: 4,
+    stateFile: immediateStatePath,
+  },
+  immediateStatePath,
+)
+try {
+  await sleep(500)
+  const beforeImmediate = immediateHost.state()
+  equal('immediate: a disabled window is ignored', beforeImmediate.inWindow, true)
+  equal('immediate: ignoring windows is not a stale-window warning', beforeImmediate.windowsStale, false)
+  equal('immediate: the override is in the snapshot', beforeImmediate.config.ignoreWindows, true)
+  await sleep(5000)
+  const afterImmediate = immediateHost.state()
+  equal('immediate: the dry-run commit happened', afterImmediate.dryRunTriggered, true)
+  equal('immediate: the override clears after the trigger', afterImmediate.config.ignoreWindows, false)
+  equal('immediate: the master switch is disarmed after the trigger', afterImmediate.armed, false)
+  check(
+    'immediate: the original disabled window is preserved',
+    afterImmediate.windows[0]?.enabled === false,
+    JSON.stringify(afterImmediate.windows),
+  )
+  check(
+    'immediate: the cleared override was persisted',
+    immediateHost.saved().at(-1)?.ignoreWindows === false,
+    JSON.stringify(immediateHost.saved().at(-1)?.ignoreWindows),
+  )
+} finally {
+  immediateHost.dispose()
 }
 // Armed reminders are recorded, never obeyed: a reminder stays armed long after
 // the AI finished, so it must not keep the machine on.
